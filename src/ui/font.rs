@@ -323,6 +323,9 @@ impl FontAtlas {
         let atlas_gen = self.atlas.generation;
         let color_gen = svgs.as_ref().map_or(0, |s| s.atlas.generation);
 
+        let ox = origin_x.round();
+        let oy = origin_y.round();
+
         if let Some(cached) = self.shaped_cache.get(&cache_key)
             && cached.atlas_generation == atlas_gen
             && (!cached.has_color || cached.color_atlas_generation == color_gen)
@@ -330,8 +333,8 @@ impl FontAtlas {
             out.reserve(cached.glyphs.len());
             for g in &cached.glyphs {
                 out.push(PositionedGlyph {
-                    x: origin_x + g.x,
-                    y: origin_y + g.y,
+                    x: ox + g.x,
+                    y: oy + g.y,
                     ..*g
                 });
             }
@@ -344,8 +347,8 @@ impl FontAtlas {
             out.reserve(relative_glyphs.len());
             for rel in &relative_glyphs {
                 out.push(PositionedGlyph {
-                    x: origin_x + rel.x,
-                    y: origin_y + rel.y,
+                    x: ox + rel.x,
+                    y: oy + rel.y,
                     ..*rel
                 });
             }
@@ -397,8 +400,8 @@ impl FontAtlas {
                     is_color: cached.is_color,
                 };
                 out.push(PositionedGlyph {
-                    x: origin_x + rel.x,
-                    y: origin_y + rel.y,
+                    x: ox + rel.x,
+                    y: oy + rel.y,
                     ..rel
                 });
                 relative_glyphs.push(rel);
@@ -565,11 +568,13 @@ impl FontAtlas {
             .iter()
             .map(|v| (swash::tag_from_bytes(&v.tag), v.value))
             .collect();
+        // swash uses smooth vertical-only hinting with linear metrics,
+        // keeping x-height crisp while matching rustybuzz horizontal advances.
         let mut scaler = self
             .var_scale_ctx
             .builder(font_ref)
             .size(f32::from(px_size))
-            .hint(false)
+            .hint(true)
             .variations(swash_vars.iter().copied())
             .build();
 

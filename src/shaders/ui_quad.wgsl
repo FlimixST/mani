@@ -108,7 +108,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var out_col = vec4<f32>(0.0);
 
     if (kind == 1) {
-        let alpha = pow(glyph_cov, 0.85) * in.color.a;
+        // Compensate sRGB blending gamma so light text on dark surfaces keeps
+        // uniform stem weight across subpixel phases without bloating dark text.
+        let fg_luma = dot(in.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let gamma_exp = mix(1.15, 0.58, fg_luma);
+        let alpha = pow(max(glyph_cov, 0.0), gamma_exp) * in.color.a;
         out_col = vec4<f32>(in.color.rgb, alpha);
     } else if (kind == 2) {
         let d = sdRoundedBox(in.local_pos, in.half_size, in.radii);
