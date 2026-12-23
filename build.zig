@@ -74,14 +74,19 @@ fn linkDawnFromDep(
         .linux => {
             if (target.cpu.arch.isX86()) {
                 if (zb.lazyDependency("dawn_x86_64_linux_gnu", .{})) |dawn| {
-                    mod.addLibraryPath(dawn.path(""));
+                    mod.addLibraryPath(dawn.path("lib64"));
                 }
             } else if (target.cpu.arch.isAARCH64()) {
                 if (zb.lazyDependency("dawn_aarch64_linux_gnu", .{})) |dawn| {
-                    mod.addLibraryPath(dawn.path(""));
+                    mod.addLibraryPath(dawn.path("lib64"));
                 }
             }
-            mod.linkSystemLibrary("X11", .{ .use_pkg_config = .no });
+            mod.linkSystemLibrary("webgpu_dawn", .{ .use_pkg_config = .no });
+            // Pass libstdc++.so.6 as an object file because Zig rewrites -lstdc++ to bundled libc++.
+            linkSystemLibStdCpp(mod);
+            mod.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
+            mod.linkSystemLibrary("pthread", .{ .use_pkg_config = .no });
+            return;
         },
         .macos => {
             if (target.cpu.arch.isX86()) {
@@ -97,6 +102,22 @@ fn linkDawnFromDep(
         else => {},
     }
     mod.linkSystemLibrary("dawn", .{ .use_pkg_config = .no });
+}
+
+fn linkSystemLibStdCpp(mod: *std.Build.Module) void {
+    const io = mod.owner.graph.io;
+    const candidates = [_][]const u8{
+        "/usr/lib/libstdc++.so.6",
+        "/usr/lib64/libstdc++.so.6",
+        "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+        "/usr/lib/aarch64-linux-gnu/libstdc++.so.6",
+    };
+    for (candidates) |path| {
+        if (std.Io.Dir.accessAbsolute(io, path, .{})) |_| {
+            mod.addObjectFile(.{ .cwd_relative = path });
+            return;
+        } else |_| {}
+    }
 }
 
 fn buildLunaSvg(

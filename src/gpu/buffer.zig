@@ -52,7 +52,7 @@ pub fn DynamicBuffer(comptime T: type) type {
 
             gctx.releaseResource(self.handle);
             self.handle = gctx.createBuffer(.{
-                .label = self.label,
+                .label = wgpu.StringView.fromSentinel(self.label),
                 .usage = self.usage,
                 .size = @as(u64, new_cap) * @sizeOf(T),
             });

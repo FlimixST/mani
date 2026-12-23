@@ -26,8 +26,8 @@
             .lazy = true,
         },
         .dawn_x86_64_linux_gnu = .{
-            .url = "https://github.com/michal-z/webgpu_dawn-x86_64-linux-gnu/archive/7d70db023bf254546024629cbec5ee6113e12a42.tar.gz",
-            .hash = "N-V-__8AAK7XUQNKNRnv1J6i189jtURJKjp3HTftoyD4Y4CB",
+            .url = "https://github.com/google/dawn/releases/download/v20261222.150506/Dawn-cb05afecc4626cabe204225664e3f01f70dbf125-ubuntu-latest-Release.tar.gz",
+            .hash = "N-V-__8AAG3YiwWVrsz1eBHQuA4Syakb-zOEji2SiEKju6tH",
             .lazy = true,
         },
         .dawn_aarch64_linux_gnu = .{

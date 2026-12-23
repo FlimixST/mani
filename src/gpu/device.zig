@@ -8,19 +8,6 @@ pub const SurfaceConfig = surface_mod.SurfaceConfig;
 pub const AlphaMode = surface_mod.AlphaMode;
 pub const PresentMode = surface_mod.PresentMode;
 
-/// Serializes zgpu's device-global swapchain alpha mode hook across threads.
-var swapchain_alpha_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-
-fn lockSwapchainAlpha() void {
-    while (swapchain_alpha_lock.swap(true, .acquire)) {
-        std.atomic.spinLoopHint();
-    }
-}
-
-fn unlockSwapchainAlpha() void {
-    swapchain_alpha_lock.store(false, .release);
-}
-
 const SurfaceBridge = struct {
     native: NativeSurface,
     width_px: u32,
@@ -108,15 +95,18 @@ pub const Device = struct {
     lost: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(gpa: std.mem.Allocator) !*Device {
-        const gctx = try zgpu.GraphicsContext.createHeadless(gpa, .{});
-        errdefer gctx.destroy(gpa);
-
         const dev = try gpa.create(Device);
+        errdefer gpa.destroy(dev);
         dev.* = .{
             .gpa = gpa,
-            .gctx = gctx,
+            .gctx = undefined,
         };
-        gctx.device.setDeviceLostCallback(onDeviceLost, dev);
+
+        const gctx = try zgpu.GraphicsContext.createHeadless(gpa, .{
+            .device_lost_callback = onDeviceLost,
+            .device_lost_userdata = dev,
+        });
+        dev.gctx = gctx;
         return dev;
     }
 
@@ -125,18 +115,21 @@ pub const Device = struct {
     }
 
     fn onDeviceLost(
+        _: ?*const wgpu.Device,
         reason: wgpu.DeviceLostReason,
-        message: ?[*:0]const u8,
-        userdata: ?*anyopaque,
+        message: wgpu.StringView,
+        userdata1: ?*anyopaque,
+        _: ?*anyopaque,
     ) callconv(.c) void {
-        if (userdata) |ptr| {
+        if (userdata1) |ptr| {
             const dev: *Device = @ptrCast(@alignCast(ptr));
             dev.lost.store(true, .release);
         }
         if (reason == .destroyed) return;
+        const msg = message.toSlice();
         std.log.err("[z3d] GPU device lost ({s}): {s}", .{
             @tagName(reason),
-            if (message) |m| std.mem.span(m) else "no message",
+            if (msg.len > 0) msg else "no message",
         });
     }
 
@@ -156,15 +149,24 @@ pub const Device = struct {
     /// Waits for all submitted GPU queue work to finish before releasing swapchains or attachments.
     pub fn waitIdle(self: *Device) void {
         var done: bool = false;
-        self.gctx.queue.onSubmittedWorkDone(0, onWaitIdleDone, @ptrCast(&done));
+        _ = self.gctx.queue.onSubmittedWorkDone(.{
+            .mode = .allow_spontaneous,
+            .callback = onWaitIdleDone,
+            .userdata1 = @ptrCast(&done),
+        });
         var spins: u32 = 0;
         while (!done and spins < 10_000) : (spins += 1) {
             self.gctx.device.tick();
         }
     }
 
-    fn onWaitIdleDone(_: wgpu.QueueWorkDoneStatus, userdata: ?*anyopaque) callconv(.c) void {
-        const done: *bool = @ptrCast(@alignCast(userdata));
+    fn onWaitIdleDone(
+        _: wgpu.QueueWorkDoneStatus,
+        _: wgpu.StringView,
+        userdata1: ?*anyopaque,
+        _: ?*anyopaque,
+    ) callconv(.c) void {
+        const done: *bool = @ptrCast(@alignCast(userdata1));
         done.* = true;
     }
 
@@ -182,11 +184,11 @@ pub const Device = struct {
     }
 };
 
-/// Per-window presentation swapchain backed by a shared Device.
+/// Per-window presentation surface backed by a shared Device.
 pub const SurfaceTarget = struct {
     device: *Device,
     surface: wgpu.Surface,
-    swapchain: wgpu.SwapChain,
+    current_tex: ?wgpu.Texture = null,
     width_px: u32,
     height_px: u32,
     present_mode: wgpu.PresentMode,
@@ -206,29 +208,23 @@ pub const SurfaceTarget = struct {
         const provider = makeWindowProvider(&bridge, native_surface);
         const surface = zgpu.createSurfaceForWindow(device.gctx.instance, provider);
         const present_mode = toWgpuPresentMode(config.present_mode);
-        const swapchain = createSwapChainLocked(
-            device.gctx.device,
-            surface,
-            config.width_px,
-            config.height_px,
-            present_mode,
-            config.alpha_mode,
-        );
         device.retainChild();
-        return .{
+        var target: SurfaceTarget = .{
             .device = device,
             .surface = surface,
-            .swapchain = swapchain,
             .width_px = config.width_px,
             .height_px = config.height_px,
             .present_mode = present_mode,
             .alpha_mode = config.alpha_mode,
         };
+        target.configureSurface();
+        return target;
     }
 
     pub fn deinit(self: *SurfaceTarget) void {
+        self.releaseCurrentTexture();
         self.device.waitIdle();
-        self.swapchain.release();
+        self.surface.unconfigure();
         self.surface.release();
         self.device.releaseChild();
         self.* = undefined;
@@ -239,57 +235,61 @@ pub const SurfaceTarget = struct {
         if (self.width_px == width_px and self.height_px == height_px) return;
         self.width_px = width_px;
         self.height_px = height_px;
-        self.recreateSwapchain();
+        self.reconfigure();
     }
 
     pub fn setPresentMode(self: *SurfaceTarget, mode: PresentMode) void {
         const wgpu_mode = toWgpuPresentMode(mode);
         if (self.present_mode == wgpu_mode) return;
         self.present_mode = wgpu_mode;
-        self.recreateSwapchain();
+        self.reconfigure();
     }
 
-    fn recreateSwapchain(self: *SurfaceTarget) void {
+    fn reconfigure(self: *SurfaceTarget) void {
+        self.releaseCurrentTexture();
         self.device.waitIdle();
-        const old_swapchain = self.swapchain;
-        self.swapchain = createSwapChainLocked(
-            self.device.gctx.device,
-            self.surface,
-            self.width_px,
-            self.height_px,
-            self.present_mode,
-            self.alpha_mode,
-        );
-        old_swapchain.release();
+        self.configureSurface();
+    }
+
+    fn releaseCurrentTexture(self: *SurfaceTarget) void {
+        if (self.current_tex) |tex| {
+            tex.release();
+            self.current_tex = null;
+        }
     }
 
     pub fn currentTextureView(self: *SurfaceTarget) wgpu.TextureView {
-        return self.swapchain.getCurrentTextureView();
+        self.releaseCurrentTexture();
+        var st: wgpu.SurfaceTexture = .{};
+        self.surface.getCurrentTexture(&st);
+        if (st.status == .outdated or st.status == .lost or st.texture == null) {
+            if (st.texture) |tex| tex.release();
+            self.configureSurface();
+            st = .{};
+            self.surface.getCurrentTexture(&st);
+        }
+        const tex = st.texture.?;
+        self.current_tex = tex;
+        return tex.createView(.{});
     }
 
     pub fn present(self: *SurfaceTarget) void {
-        self.swapchain.present();
+        _ = self.surface.present();
+        self.releaseCurrentTexture();
     }
 
-    fn createSwapChainLocked(
-        wgpu_device: wgpu.Device,
-        surface: wgpu.Surface,
-        width_px: u32,
-        height_px: u32,
-        present_mode: wgpu.PresentMode,
-        alpha_mode: AlphaMode,
-    ) wgpu.SwapChain {
-        lockSwapchainAlpha();
-        defer unlockSwapchainAlpha();
-        zgpu.setNextSwapchainAlphaMode(wgpu_device, alpha_mode == .premultiplied);
-        defer zgpu.setNextSwapchainAlphaMode(wgpu_device, null);
-        return wgpu_device.createSwapChain(surface, .{
-            .label = "z3d-swapchain",
-            .usage = .{ .render_attachment = true },
+    fn configureSurface(self: *SurfaceTarget) void {
+        self.surface.configure(.{
+            .device = self.device.gctx.device,
             .format = zgpu.GraphicsContext.swapchain_format,
-            .width = width_px,
-            .height = height_px,
-            .present_mode = present_mode,
+            .usage = .{ .render_attachment = true },
+            .width = self.width_px,
+            .height = self.height_px,
+            .alpha_mode = switch (self.alpha_mode) {
+                .@"opaque" => .opaq,
+                .premultiplied => .premultiplied,
+            },
+            .present_mode = self.present_mode,
         });
     }
 };
@@ -370,7 +370,7 @@ pub const RenderTarget = struct {
         const gctx = self.device.gctx;
 
         self.color_tex = gctx.createTexture(.{
-            .label = "z3d-hdr-color",
+            .label = wgpu.StringView.fromSlice("z3d-hdr-color"),
             .usage = .{ .render_attachment = true, .texture_binding = true },
             .dimension = .tdim_2d,
             .size = .{
@@ -391,7 +391,7 @@ pub const RenderTarget = struct {
 
         if (self.msaa_samples > 1) {
             self.msaa_tex = gctx.createTexture(.{
-                .label = "z3d-hdr-msaa",
+                .label = wgpu.StringView.fromSlice("z3d-hdr-msaa"),
                 .usage = .{ .render_attachment = true },
                 .dimension = .tdim_2d,
                 .size = .{
@@ -412,7 +412,7 @@ pub const RenderTarget = struct {
         }
 
         self.depth_tex = gctx.createTexture(.{
-            .label = "z3d-depth",
+            .label = wgpu.StringView.fromSlice("z3d-depth"),
             .usage = .{ .render_attachment = true, .texture_binding = true },
             .dimension = .tdim_2d,
             .size = .{

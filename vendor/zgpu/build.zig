@@ -118,7 +118,6 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .link_libcpp = target.result.abi != .msvc,
         }),
     });
     b.installArtifact(zdawn);
@@ -129,18 +128,14 @@ pub fn build(b: *std.Build) void {
     zdawn.root_module.addIncludePath(b.path("src"));
 
     zdawn.root_module.addCSourceFile(.{
-        .file = b.path("src/dawn.cpp"),
-        .flags = &.{ "-std=c++17", "-fno-sanitize=undefined" },
-    });
-    zdawn.root_module.addCSourceFile(.{
-        .file = b.path("src/dawn_proc.c"),
-        .flags = &.{"-fno-sanitize=undefined"},
+        .file = b.path("src/vulkan_dmabuf.c"),
+        .flags = &.{ "-std=gnu11", "-fno-sanitize=undefined" },
     });
 
     const test_step = b.step("test", "Run zgpu tests");
 
     const translate_c = b.addTranslateC(.{
-        .root_source_file = b.path("libs/dawn/include/webgpu/webgpu.h"),
+        .root_source_file = b.path("libs/dawn/include/dawn/webgpu.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -204,13 +199,19 @@ pub fn addLibraryPathsTo(compile_step: *std.Build.Step.Compile) void {
         .linux => {
             if (target.cpu.arch.isX86()) {
                 if (b.lazyDependency("dawn_x86_64_linux_gnu", .{})) |dawn_prebuilt| {
-                    compile_step.root_module.addLibraryPath(dawn_prebuilt.path(""));
+                    compile_step.root_module.addLibraryPath(dawn_prebuilt.path("lib64"));
                 }
             } else if (target.cpu.arch.isAARCH64()) {
                 if (b.lazyDependency("dawn_aarch64_linux_gnu", .{})) |dawn_prebuilt| {
-                    compile_step.root_module.addLibraryPath(dawn_prebuilt.path(""));
+                    compile_step.root_module.addLibraryPath(dawn_prebuilt.path("lib64"));
                 }
             }
+            compile_step.root_module.linkSystemLibrary("webgpu_dawn", .{ .use_pkg_config = .no });
+            // Pass libstdc++.so.6 as an object file because Zig rewrites -lstdc++ to bundled libc++.
+            linkSystemLibStdCpp(compile_step.root_module);
+            compile_step.root_module.linkSystemLibrary("dl", .{ .use_pkg_config = .no });
+            compile_step.root_module.linkSystemLibrary("pthread", .{ .use_pkg_config = .no });
+            return;
         },
         .macos => {
             if (target.cpu.arch.isX86()) {
@@ -226,6 +227,22 @@ pub fn addLibraryPathsTo(compile_step: *std.Build.Step.Compile) void {
         else => {},
     }
     compile_step.root_module.linkSystemLibrary("dawn", .{});
+}
+
+fn linkSystemLibStdCpp(mod: *std.Build.Module) void {
+    const io = mod.owner.graph.io;
+    const candidates = [_][]const u8{
+        "/usr/lib/libstdc++.so.6",
+        "/usr/lib64/libstdc++.so.6",
+        "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+        "/usr/lib/aarch64-linux-gnu/libstdc++.so.6",
+    };
+    for (candidates) |path| {
+        if (std.Io.Dir.accessAbsolute(io, path, .{})) |_| {
+            mod.addObjectFile(.{ .cwd_relative = path });
+            return;
+        } else |_| {}
+    }
 }
 
 pub fn checkTargetSupported(target: std.Target) bool {

@@ -189,13 +189,13 @@ pub const IblBaker = struct {
         const bake_shader = zgpu.createWgslShaderModule(gctx.device, wgsl_ibl_bake, "z3d_ibl_bake");
         defer bake_shader.release();
         const pipe_env_cube = gctx.createComputePipeline(bake_layout, .{
-            .compute = .{ .module = bake_shader, .entry_point = "cs_env_cube" },
+            .compute = .{ .module = bake_shader, .entry_point = wgpu.StringView.fromSlice("cs_env_cube") },
         });
         const pipe_irradiance = gctx.createComputePipeline(bake_layout, .{
-            .compute = .{ .module = bake_shader, .entry_point = "cs_irradiance" },
+            .compute = .{ .module = bake_shader, .entry_point = wgpu.StringView.fromSlice("cs_irradiance") },
         });
         const pipe_prefilter = gctx.createComputePipeline(bake_layout, .{
-            .compute = .{ .module = bake_shader, .entry_point = "cs_prefilter" },
+            .compute = .{ .module = bake_shader, .entry_point = wgpu.StringView.fromSlice("cs_prefilter") },
         });
 
         generateBrdfLut(gctx, brdf_lut_view);
@@ -443,7 +443,7 @@ fn generateBrdfLut(gctx: *zgpu.GraphicsContext, dst_view: zgpu.TextureViewHandle
     const shader = zgpu.createWgslShaderModule(gctx.device, wgsl_brdf_lut, "z3d_brdf_lut");
     defer shader.release();
     const pipe = gctx.createComputePipeline(layout, .{
-        .compute = .{ .module = shader, .entry_point = "cs_main" },
+        .compute = .{ .module = shader, .entry_point = wgpu.StringView.fromSlice("cs_main") },
     });
     defer gctx.releaseResource(pipe);
     const bg = gctx.createBindGroup(bgl, &.{

@@ -74,7 +74,9 @@ pub const GraphicsContextOptions = struct {
     present_mode: wgpu.PresentMode = .fifo,
     premultiplied_alpha: bool = false,
     required_features: []const wgpu.FeatureName = &.{},
-    required_limits: ?*const wgpu.RequiredLimits = null,
+    required_limits: ?*const wgpu.Limits = null,
+    device_lost_callback: ?wgpu.DeviceLostCallback = null,
+    device_lost_userdata: ?*anyopaque = null,
 };
 
 pub const GraphicsContext = struct {
@@ -84,13 +86,11 @@ pub const GraphicsContext = struct {
 
     stats: FrameStats = .{},
 
-    native_instance: DawnNativeInstance,
     instance: wgpu.Instance,
     device: wgpu.Device,
     queue: wgpu.Queue,
     surface: wgpu.Surface,
-    swapchain: wgpu.SwapChain,
-    swapchain_descriptor: wgpu.SwapChainDescriptor,
+    surface_config: wgpu.SurfaceConfiguration,
 
     buffer_pool: BufferPool,
     texture_pool: TexturePool,
@@ -136,87 +136,77 @@ pub const GraphicsContext = struct {
         maybe_window_provider: ?WindowProvider,
         options: GraphicsContextOptions,
     ) !*GraphicsContext {
-        if (!emscripten) dawnProcSetProcs(dnGetProcs());
-
-        const native_instance = if (!emscripten) dniCreate();
-        errdefer if (!emscripten) dniDestroy(native_instance);
-
-        const instance = if (emscripten) wgpu.createInstance(.{}) else dniGetWgpuInstance(native_instance).?;
+        const instance = wgpu.createInstance(null);
+        errdefer instance.release();
 
         const adapter = adapter: {
             const Response = struct {
-                status: wgpu.RequestAdapterStatus = .unknown,
-                adapter: wgpu.Adapter = undefined,
+                status: wgpu.RequestAdapterStatus = .err,
+                adapter: ?wgpu.Adapter = null,
             };
 
             const callback = (struct {
                 fn callback(
                     status: wgpu.RequestAdapterStatus,
-                    adapter: wgpu.Adapter,
-                    message: ?[*:0]const u8,
-                    userdata: ?*anyopaque,
+                    adapter: ?wgpu.Adapter,
+                    message: wgpu.StringView,
+                    userdata1: ?*anyopaque,
+                    _: ?*anyopaque,
                 ) callconv(.c) void {
                     _ = message;
-                    const response = @as(*Response, @ptrCast(@alignCast(userdata)));
+                    const response: *Response = @ptrCast(@alignCast(userdata1));
                     response.status = status;
                     response.adapter = adapter;
                 }
             }).callback;
 
             var response = Response{};
-            instance.requestAdapter(
+            _ = instance.requestAdapter(
                 .{ .power_preference = .high_performance },
-                callback,
-                @ptrCast(&response),
+                .{
+                    .mode = .allow_spontaneous,
+                    .callback = callback,
+                    .userdata1 = @ptrCast(&response),
+                },
             );
+            instance.processEvents();
 
-            if (emscripten) {
-                // wait for response. requires emscripten `-sASYNC` flag
-                // otherwise whole api would need to be changed in a way that allows whole program to return from main and wait to js to call back
-                std.log.debug("wait for instance.requestAdapter...", .{});
-                while (response.status == .unknown) emscripten_sleep(5);
-                std.log.debug("{}", .{response.status});
-            }
-
-            if (response.status != .success) {
+            if (response.status != .success or response.adapter == null) {
                 std.log.err("Failed to request GPU adapter (status: {s}).", .{@tagName(response.status)});
                 return error.NoGraphicsAdapter;
             }
-            break :adapter response.adapter;
+            break :adapter response.adapter.?;
         };
-        errdefer adapter.release();
+        defer adapter.release();
 
-        var properties: wgpu.AdapterProperties = undefined;
-        properties.next_in_chain = null;
-        adapter.getProperties(&properties);
-
-        if (emscripten) {
-            properties.name = "emscripten";
-            properties.driver_description = "emscripten";
-            properties.adapter_type = .unknown;
-            properties.backend_type = .undef;
+        var info: wgpu.AdapterInfo = .{};
+        if (adapter.getInfo(&info) == .success) {
+            defer info.freeMembers();
+            std.log.info("[zgpu] High-performance device has been selected:", .{});
+            std.log.info("[zgpu]   Name: {s}", .{info.device.toSlice()});
+            std.log.info("[zgpu]   Driver: {s}", .{info.description.toSlice()});
+            std.log.info("[zgpu]   Adapter type: {s}", .{@tagName(info.adapter_type)});
+            std.log.info("[zgpu]   Backend type: {s}", .{@tagName(info.backend_type)});
         }
-        std.log.info("[zgpu] High-performance device has been selected:", .{});
-        std.log.info("[zgpu]   Name: {s}", .{properties.name});
-        std.log.info("[zgpu]   Driver: {s}", .{properties.driver_description});
-        std.log.info("[zgpu]   Adapter type: {s}", .{@tagName(properties.adapter_type)});
-        std.log.info("[zgpu]   Backend type: {s}", .{@tagName(properties.backend_type)});
 
         const device = device: {
             const Response = struct {
-                status: wgpu.RequestDeviceStatus = .unknown,
-                device: wgpu.Device = undefined,
+                status: wgpu.RequestDeviceStatus = .err,
+                device: ?wgpu.Device = null,
             };
 
             const callback = (struct {
                 fn callback(
                     status: wgpu.RequestDeviceStatus,
-                    device: wgpu.Device,
-                    message: ?[*:0]const u8,
-                    userdata: ?*anyopaque,
+                    device: ?wgpu.Device,
+                    message: wgpu.StringView,
+                    userdata1: ?*anyopaque,
+                    _: ?*anyopaque,
                 ) callconv(.c) void {
-                    _ = message;
-                    const response = @as(*Response, @ptrCast(@alignCast(userdata)));
+                    if (status != .success) {
+                        std.log.err("[zgpu] requestDevice error: {s}", .{message.toSlice()});
+                    }
+                    const response: *Response = @ptrCast(@alignCast(userdata1));
                     response.status = status;
                     response.device = device;
                 }
@@ -235,61 +225,91 @@ pub const GraphicsContext = struct {
             const dawn_toggles = wgpu.DawnTogglesDescriptor{
                 .chain = .{ .next = null, .struct_type = .dawn_toggles_descriptor },
                 .enabled_toggles_count = num_toggles,
-                .enabled_toggles = &toggles,
+                .enabled_toggles = if (num_toggles > 0) &toggles else null,
             };
 
-            var response = Response{};
-            adapter.requestDevice(
-                wgpu.DeviceDescriptor{
-                    .next_in_chain = @ptrCast(&dawn_toggles),
-                    .required_features_count = options.required_features.len,
-                    .required_features = options.required_features.ptr,
-                    .required_limits = @ptrCast(options.required_limits),
-                },
-                callback,
-                @ptrCast(&response),
-            );
-
-            if (emscripten) {
-                // wait for response. requires emscripten `-sASYNC` flag
-                // otherwise whole api would need to be changed in a way that allows whole program to return from main and wait to js to call back
-                std.log.debug("wait for adapter.requestDevice...", .{});
-                while (response.status == .unknown) emscripten_sleep(5);
-                std.log.debug("{}", .{response.status});
+            // Enable Linux DMA-BUF shared texture memory when supported by the adapter.
+            var feature_buf: [32]wgpu.FeatureName = undefined;
+            var feature_count: usize = 0;
+            for (options.required_features) |feat| {
+                if (feature_count < feature_buf.len) {
+                    feature_buf[feature_count] = feat;
+                    feature_count += 1;
+                }
+            }
+            const dmabuf_features = [_]wgpu.FeatureName{
+                .shared_texture_memory_dma_buf,
+                .shared_fence_sync_fd,
+            };
+            for (dmabuf_features) |feat| {
+                if (adapter.hasFeature(feat) and feature_count < feature_buf.len) {
+                    var already = false;
+                    for (feature_buf[0..feature_count]) |existing| {
+                        if (existing == feat) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) {
+                        feature_buf[feature_count] = feat;
+                        feature_count += 1;
+                    }
+                }
             }
 
-            if (response.status != .success) {
+            var response = Response{};
+            _ = adapter.requestDevice(
+                wgpu.DeviceDescriptor{
+                    .next_in_chain = if (num_toggles > 0) @ptrCast(&dawn_toggles) else null,
+                    .required_features_count = feature_count,
+                    .required_features = if (feature_count > 0) &feature_buf else null,
+                    .required_limits = options.required_limits,
+                    .device_lost_callback_info = .{
+                        .mode = .allow_spontaneous,
+                        .callback = options.device_lost_callback,
+                        .userdata1 = options.device_lost_userdata,
+                    },
+                    .uncaptured_error_callback_info = .{
+                        .callback = logUnhandledError,
+                        .userdata1 = null,
+                    },
+                },
+                .{
+                    .mode = .allow_spontaneous,
+                    .callback = callback,
+                    .userdata1 = @ptrCast(&response),
+                },
+            );
+            instance.processEvents();
+
+            if (response.status != .success or response.device == null) {
                 std.log.err("Failed to request GPU device (status: {s}).", .{@tagName(response.status)});
                 return error.NoGraphicsDevice;
             }
-            break :device response.device;
+            break :device response.device.?;
         };
         errdefer device.release();
 
-        device.setUncapturedErrorCallback(logUnhandledError, null);
-
         const headless = maybe_window_provider == null;
         var surface: wgpu.Surface = undefined;
-        var swapchain: wgpu.SwapChain = undefined;
-        var swapchain_descriptor = wgpu.SwapChainDescriptor{
-            .label = "zig-gamedev-gctx-swapchain",
-            .usage = .{ .render_attachment = true },
+        var surface_config = wgpu.SurfaceConfiguration{
+            .device = device,
             .format = swapchain_format,
+            .usage = .{ .render_attachment = true },
             .width = 1,
             .height = 1,
+            .alpha_mode = if (options.premultiplied_alpha) .premultiplied else .opaq,
             .present_mode = options.present_mode,
         };
         if (maybe_window_provider) |window_provider| {
             surface = createSurfaceForWindow(instance, window_provider);
             const framebuffer_size = window_provider.getFramebufferSize();
-            swapchain_descriptor.width = @intCast(framebuffer_size[0]);
-            swapchain_descriptor.height = @intCast(framebuffer_size[1]);
-            setNextSwapchainAlphaMode(device, options.premultiplied_alpha);
-            defer setNextSwapchainAlphaMode(device, null);
-            swapchain = device.createSwapChain(surface, swapchain_descriptor);
+            surface_config.width = @intCast(framebuffer_size[0]);
+            surface_config.height = @intCast(framebuffer_size[1]);
+            surface.configure(surface_config);
         }
         errdefer if (!headless) {
-            swapchain.release();
+            surface.unconfigure();
             surface.release();
         };
 
@@ -310,13 +330,11 @@ pub const GraphicsContext = struct {
         const gctx = try allocator.create(GraphicsContext);
         gctx.* = .{
             .window_provider = maybe_window_provider orelse default_provider,
-            .native_instance = if (emscripten) null else native_instance,
             .instance = instance,
             .device = device,
             .queue = device.getQueue(),
             .surface = surface,
-            .swapchain = swapchain,
-            .swapchain_descriptor = swapchain_descriptor,
+            .surface_config = surface_config,
             .buffer_pool = BufferPool.init(allocator, zgpu_options.buffer_pool_size),
             .texture_pool = TexturePool.init(allocator, zgpu_options.texture_pool_size),
             .texture_view_pool = TextureViewPool.init(allocator, zgpu_options.texture_view_pool_size),
@@ -364,12 +382,12 @@ pub const GraphicsContext = struct {
         gctx.render_pipeline_pool.deinit(allocator);
         gctx.compute_pipeline_pool.deinit(allocator);
         if (!gctx.headless) {
-            gctx.swapchain.release();
+            gctx.surface.unconfigure();
             gctx.surface.release();
         }
         gctx.queue.release();
         gctx.device.release();
-        if (!emscripten) dniDestroy(gctx.native_instance);
+        gctx.instance.release();
         allocator.destroy(gctx);
     }
 
@@ -418,8 +436,14 @@ pub const GraphicsContext = struct {
         gctx.uniformsNextStagingBuffer();
     }
 
-    fn uniformsMappedCallback(status: wgpu.BufferMapAsyncStatus, userdata: ?*anyopaque) callconv(.c) void {
-        const usb = @as(*UniformsStagingBuffer, @ptrCast(@alignCast(userdata)));
+    fn uniformsMappedCallback(
+        status: wgpu.MapAsyncStatus,
+        message: wgpu.StringView,
+        userdata1: ?*anyopaque,
+        _: ?*anyopaque,
+    ) callconv(.c) void {
+        _ = message;
+        const usb: *UniformsStagingBuffer = @ptrCast(@alignCast(userdata1));
         assert(usb.slice == null);
         if (status == .success) {
             usb.slice = usb.buffer.getMappedRange(u8, 0, uniforms_buffer_size).?;
@@ -433,12 +457,15 @@ pub const GraphicsContext = struct {
             // Map staging buffer which was used this frame.
             const current = gctx.uniforms.stage.current;
             assert(gctx.uniforms.stage.buffers[current].slice == null);
-            gctx.uniforms.stage.buffers[current].buffer.mapAsync(
+            _ = gctx.uniforms.stage.buffers[current].buffer.mapAsync(
                 .{ .write = true },
                 0,
                 uniforms_buffer_size,
-                uniformsMappedCallback,
-                @ptrCast(&gctx.uniforms.stage.buffers[current]),
+                .{
+                    .mode = .allow_spontaneous,
+                    .callback = uniformsMappedCallback,
+                    .userdata1 = @ptrCast(&gctx.uniforms.stage.buffers[current]),
+                },
             );
         }
 
@@ -522,7 +549,11 @@ pub const GraphicsContext = struct {
         command_buffers.append(fb_allocator.allocator(), stage_commands) catch unreachable;
         command_buffers.appendSlice(fb_allocator.allocator(), commands) catch unreachable;
 
-        gctx.queue.onSubmittedWorkDone(0, gpuWorkDone, @ptrCast(&gctx.stats.gpu_frame_number));
+        _ = gctx.queue.onSubmittedWorkDone(.{
+            .mode = .allow_spontaneous,
+            .callback = gpuWorkDone,
+            .userdata1 = @ptrCast(&gctx.stats.gpu_frame_number),
+        });
         gctx.queue.submit(command_buffers.items);
 
         gctx.stats.tick(gctx.window_provider.getTime());
@@ -530,8 +561,14 @@ pub const GraphicsContext = struct {
         gctx.uniformsNextStagingBuffer();
     }
 
-    fn gpuWorkDone(status: wgpu.QueueWorkDoneStatus, userdata: ?*anyopaque) callconv(.c) void {
-        const gpu_frame_number: *u64 = @ptrCast(@alignCast(userdata));
+    fn gpuWorkDone(
+        status: wgpu.QueueWorkDoneStatus,
+        message: wgpu.StringView,
+        userdata1: ?*anyopaque,
+        _: ?*anyopaque,
+    ) callconv(.c) void {
+        _ = message;
+        const gpu_frame_number: *u64 = @ptrCast(@alignCast(userdata1));
         gpu_frame_number.* += 1;
         if (status != .success) {
             std.log.err("[zgpu] Failed to complete GPU work (status: {s}).", .{@tagName(status)});
@@ -542,24 +579,20 @@ pub const GraphicsContext = struct {
         normal_execution,
         swap_chain_resized,
     } {
-        if (!emscripten) gctx.swapchain.present();
+        if (!emscripten) _ = gctx.surface.present();
 
         const fb_size = gctx.window_provider.getFramebufferSize();
-        if (gctx.swapchain_descriptor.width != fb_size[0] or
-            gctx.swapchain_descriptor.height != fb_size[1])
+        if (gctx.surface_config.width != fb_size[0] or
+            gctx.surface_config.height != fb_size[1])
         {
             if (fb_size[0] != 0 and fb_size[1] != 0) {
-                gctx.swapchain_descriptor.width = @intCast(fb_size[0]);
-                gctx.swapchain_descriptor.height = @intCast(fb_size[1]);
-                gctx.swapchain.release();
-
-                setNextSwapchainAlphaMode(gctx.device, gctx.premultiplied_alpha);
-                defer setNextSwapchainAlphaMode(gctx.device, null);
-                gctx.swapchain = gctx.device.createSwapChain(gctx.surface, gctx.swapchain_descriptor);
+                gctx.surface_config.width = @intCast(fb_size[0]);
+                gctx.surface_config.height = @intCast(fb_size[1]);
+                gctx.surface.configure(gctx.surface_config);
 
                 std.log.info(
                     "[zgpu] Window has been resized to: {d}x{d}.",
-                    .{ gctx.swapchain_descriptor.width, gctx.swapchain_descriptor.height },
+                    .{ gctx.surface_config.width, gctx.surface_config.height },
                 );
                 return .swap_chain_resized;
             }
@@ -617,6 +650,7 @@ pub const GraphicsContext = struct {
         var dim = descriptor.dimension;
         if (!emscripten and dim == .undef) {
             dim = switch (info.dimension) {
+                .undef => .undef,
                 .tdim_1d => .tvdim_1d,
                 .tdim_2d => .tvdim_2d,
                 .tdim_3d => .tvdim_3d,
@@ -678,20 +712,21 @@ pub const GraphicsContext = struct {
 
         fn create(
             status: wgpu.CreatePipelineAsyncStatus,
-            pipeline: wgpu.RenderPipeline,
-            message: ?[*:0]const u8,
-            userdata: ?*anyopaque,
+            pipeline: ?wgpu.RenderPipeline,
+            message: wgpu.StringView,
+            userdata1: ?*anyopaque,
+            _: ?*anyopaque,
         ) callconv(.c) void {
-            const op = @as(*AsyncCreateOpRender, @ptrCast(@alignCast(userdata)));
-            if (status == .success) {
+            const op: *AsyncCreateOpRender = @ptrCast(@alignCast(userdata1));
+            if (status == .success and pipeline != null) {
                 op.result.* = op.gctx.render_pipeline_pool.addResource(
                     op.gctx.*,
-                    .{ .gpuobj = pipeline, .pipeline_layout_handle = op.pipeline_layout },
+                    .{ .gpuobj = pipeline.?, .pipeline_layout_handle = op.pipeline_layout },
                 );
             } else {
                 std.log.err(
-                    "[zgpu] Failed to async create render pipeline (status: {s}, message: {?s}).",
-                    .{ @tagName(status), message },
+                    "[zgpu] Failed to async create render pipeline (status: {s}, message: {s}).",
+                    .{ @tagName(status), message.toSlice() },
                 );
             }
             op.allocator.destroy(op);
@@ -715,7 +750,11 @@ pub const GraphicsContext = struct {
             .pipeline_layout = pipeline_layout,
             .allocator = allocator,
         };
-        gctx.device.createRenderPipelineAsync(desc, AsyncCreateOpRender.create, @ptrCast(op));
+        _ = gctx.device.createRenderPipelineAsync(desc, .{
+            .mode = .allow_spontaneous,
+            .callback = AsyncCreateOpRender.create,
+            .userdata1 = @ptrCast(op),
+        });
     }
 
     pub fn createComputePipeline(
@@ -739,20 +778,21 @@ pub const GraphicsContext = struct {
 
         fn create(
             status: wgpu.CreatePipelineAsyncStatus,
-            pipeline: wgpu.ComputePipeline,
-            message: ?[*:0]const u8,
-            userdata: ?*anyopaque,
+            pipeline: ?wgpu.ComputePipeline,
+            message: wgpu.StringView,
+            userdata1: ?*anyopaque,
+            _: ?*anyopaque,
         ) callconv(.c) void {
-            const op = @as(*AsyncCreateOpCompute, @ptrCast(@alignCast(userdata)));
-            if (status == .success) {
+            const op: *AsyncCreateOpCompute = @ptrCast(@alignCast(userdata1));
+            if (status == .success and pipeline != null) {
                 op.result.* = op.gctx.compute_pipeline_pool.addResource(
                     op.gctx.*,
-                    .{ .gpuobj = pipeline, .pipeline_layout_handle = op.pipeline_layout },
+                    .{ .gpuobj = pipeline.?, .pipeline_layout_handle = op.pipeline_layout },
                 );
             } else {
                 std.log.err(
-                    "[zgpu] Failed to async create compute pipeline (status: {s}, message: {?s}).",
-                    .{ @tagName(status), message },
+                    "[zgpu] Failed to async create compute pipeline (status: {s}, message: {s}).",
+                    .{ @tagName(status), message.toSlice() },
                 );
             }
             op.allocator.destroy(op);
@@ -776,7 +816,11 @@ pub const GraphicsContext = struct {
             .pipeline_layout = pipeline_layout,
             .allocator = allocator,
         };
-        gctx.device.createComputePipelineAsync(desc, AsyncCreateOpCompute.create, @ptrCast(op));
+        _ = gctx.device.createComputePipelineAsync(desc, .{
+            .mode = .allow_spontaneous,
+            .callback = AsyncCreateOpCompute.create,
+            .userdata1 = @ptrCast(op),
+        });
     }
 
     pub fn createBindGroup(
@@ -1050,7 +1094,7 @@ pub const GraphicsContext = struct {
             mipgen.pipeline = gctx.createComputePipeline(pipeline_layout, .{
                 .compute = .{
                     .module = cs_module,
-                    .entry_point = "main",
+                    .entry_point = wgpu.StringView.fromSlice("main"),
                 },
             });
 
@@ -1158,27 +1202,35 @@ pub const GraphicsContext = struct {
     }
 };
 
-// Defined in dawn.cpp
-const DawnNativeInstance = ?*opaque {};
-const DawnProcsTable = ?*opaque {};
-extern fn dniCreate() DawnNativeInstance;
-extern fn dniDestroy(dni: DawnNativeInstance) void;
-extern fn dniGetWgpuInstance(dni: DawnNativeInstance) ?wgpu.Instance;
-extern fn dnGetProcs() DawnProcsTable;
-extern fn dnEnableVulkanPremultipliedSwapchainHook(device: wgpu.Device) bool;
-extern fn dnSetNextSwapchainAlphaMode(mode: i32) void;
-extern fn dnWrapVulkanDmaBufImage(
+// Defined in vulkan_dmabuf.c
+extern fn dnImportDmaBufSharedTextureMemory(
     device: wgpu.Device,
-    memory_fd: c_int,
+    width: u32,
+    height: u32,
+    drm_format: u32,
+    drm_modifier: u64,
+    plane_count: u32,
+    fds: [*]const c_int,
+    offsets: [*]const u32,
+    strides: [*]const u32,
+) ?wgpu.SharedTextureMemory;
+extern fn dnCreateSharedDmaBufTexture(
+    memory: wgpu.SharedTextureMemory,
     width: u32,
     height: u32,
     format: wgpu.TextureFormat,
-    drm_modifier: u64,
-    plane_count: u32,
-    offsets: [*]const u64,
-    strides: [*]const u32,
 ) ?wgpu.Texture;
-extern fn dnExportVulkanDmaBufImage(device: ?wgpu.Device, texture: wgpu.Texture) bool;
+extern fn dnBeginDmaBufTextureAccess(
+    device: wgpu.Device,
+    memory: wgpu.SharedTextureMemory,
+    texture: wgpu.Texture,
+    dmabuf_fd: c_int,
+) bool;
+extern fn dnEndDmaBufTextureAccess(
+    memory: wgpu.SharedTextureMemory,
+    texture: wgpu.Texture,
+) bool;
+extern fn dnReleaseSharedTextureMemory(memory: ?wgpu.SharedTextureMemory) void;
 extern fn dnQueryVulkanDmaBufModifiers(
     device: wgpu.Device,
     format: wgpu.TextureFormat,
@@ -1186,50 +1238,64 @@ extern fn dnQueryVulkanDmaBufModifiers(
     max_modifiers: u32,
 ) u32;
 
-pub fn enableVulkanPremultipliedSwapchainHook(device: wgpu.Device) bool {
-    if (emscripten) return false;
-    return dnEnableVulkanPremultipliedSwapchainHook(device);
-}
-
-pub fn setNextSwapchainAlphaMode(device: wgpu.Device, premultiplied: ?bool) void {
-    if (emscripten) return;
-    if (premultiplied) |want_premul| {
-        _ = dnEnableVulkanPremultipliedSwapchainHook(device);
-        dnSetNextSwapchainAlphaMode(if (want_premul) 1 else 0);
-    } else {
-        dnSetNextSwapchainAlphaMode(-1);
-    }
-}
-
-pub fn wrapVulkanDmaBufImage(
+pub fn importDmaBufSharedTextureMemory(
     device: wgpu.Device,
-    memory_fd: c_int,
     width: u32,
     height: u32,
-    format: wgpu.TextureFormat,
+    drm_format: u32,
     drm_modifier: u64,
-    offsets: []const u64,
+    fds: []const c_int,
+    offsets: []const u32,
     strides: []const u32,
-) ?wgpu.Texture {
+) ?wgpu.SharedTextureMemory {
     if (emscripten) return null;
-    std.debug.assert(offsets.len == strides.len);
-    std.debug.assert(offsets.len > 0);
-    return dnWrapVulkanDmaBufImage(
+    std.debug.assert(fds.len > 0);
+    std.debug.assert(fds.len == offsets.len);
+    std.debug.assert(fds.len == strides.len);
+    return dnImportDmaBufSharedTextureMemory(
         device,
-        memory_fd,
         width,
         height,
-        format,
+        drm_format,
         drm_modifier,
-        @intCast(offsets.len),
+        @intCast(fds.len),
+        fds.ptr,
         offsets.ptr,
         strides.ptr,
     );
 }
 
-pub fn exportVulkanDmaBufImage(device: ?wgpu.Device, texture: wgpu.Texture) bool {
+pub fn createSharedDmaBufTexture(
+    memory: wgpu.SharedTextureMemory,
+    width: u32,
+    height: u32,
+    format: wgpu.TextureFormat,
+) ?wgpu.Texture {
+    if (emscripten) return null;
+    return dnCreateSharedDmaBufTexture(memory, width, height, format);
+}
+
+pub fn beginDmaBufTextureAccess(
+    device: wgpu.Device,
+    memory: wgpu.SharedTextureMemory,
+    texture: wgpu.Texture,
+    dmabuf_fd: c_int,
+) bool {
     if (emscripten) return false;
-    return dnExportVulkanDmaBufImage(device, texture);
+    return dnBeginDmaBufTextureAccess(device, memory, texture, dmabuf_fd);
+}
+
+pub fn endDmaBufTextureAccess(
+    memory: wgpu.SharedTextureMemory,
+    texture: wgpu.Texture,
+) bool {
+    if (emscripten) return false;
+    return dnEndDmaBufTextureAccess(memory, texture);
+}
+
+pub fn releaseSharedTextureMemory(memory: ?wgpu.SharedTextureMemory) void {
+    if (emscripten) return;
+    dnReleaseSharedTextureMemory(memory);
 }
 
 pub fn queryVulkanDmaBufModifiers(
@@ -1246,9 +1312,6 @@ pub fn queryVulkanDmaBufModifiers(
     );
     return out_modifiers[0..@min(count, out_modifiers.len)];
 }
-
-// Defined in Dawn codebase
-extern fn dawnProcSetProcs(procs: DawnProcsTable) void;
 
 extern fn emscripten_sleep(ms: u32) void;
 
@@ -1301,7 +1364,7 @@ pub fn textureEntry(
         .texture = .{
             .sample_type = sample_type,
             .view_dimension = view_dimension,
-            .multisampled = multisampled,
+            .multisampled = wgpu.U32Bool.fromBool(multisampled),
         },
     };
 }
@@ -1364,13 +1427,13 @@ pub fn createRenderPipelineSimple(
     const pipe_desc = wgpu.RenderPipelineDescriptor{
         .vertex = wgpu.VertexState{
             .module = vs_mod,
-            .entry_point = "main",
+            .entry_point = wgpu.StringView.fromSlice("main"),
             .buffer_count = if (vertex_buffers) |vbs| vbs.len else 0,
             .buffers = if (vertex_buffers) |vbs| &vbs else null,
         },
         .fragment = &wgpu.FragmentState{
             .module = fs_mod,
-            .entry_point = "main",
+            .entry_point = wgpu.StringView.fromSlice("main"),
             .target_count = color_targets.len,
             .targets = &color_targets,
         },
@@ -1433,13 +1496,13 @@ pub fn createWgslShaderModule(
     source: [*:0]const u8,
     label: ?[*:0]const u8,
 ) wgpu.ShaderModule {
-    const wgsl_desc = wgpu.ShaderModuleWGSLDescriptor{
-        .chain = .{ .next = null, .struct_type = .shader_module_wgsl_descriptor },
-        .code = source,
+    const wgsl_desc = wgpu.ShaderSourceWGSL{
+        .chain = .{ .next = null, .struct_type = .shader_source_wgsl },
+        .code = wgpu.StringView.fromSentinel(source),
     };
     const desc = wgpu.ShaderModuleDescriptor{
         .next_in_chain = @ptrCast(&wgsl_desc),
-        .label = if (label) |l| l else null,
+        .label = wgpu.StringView.fromSentinel(label),
     };
     return device.createShaderModule(desc);
 }
@@ -1820,58 +1883,49 @@ pub fn createSurfaceForWindow(instance: wgpu.Instance, window_provider: WindowPr
 
     return switch (descriptor) {
         .metal_layer => |src| blk: {
-            var desc: wgpu.SurfaceDescriptorFromMetalLayer = undefined;
-            desc.chain.next = null;
-            desc.chain.struct_type = .surface_descriptor_from_metal_layer;
-            desc.layer = src.layer;
+            var desc: wgpu.SurfaceSourceMetalLayer = .{
+                .chain = .{ .next = null, .struct_type = .surface_source_metal_layer },
+                .layer = src.layer,
+            };
             break :blk instance.createSurface(.{
                 .next_in_chain = @ptrCast(&desc),
-                .label = if (src.label) |l| l else null,
+                .label = wgpu.StringView.fromSentinel(src.label),
             });
         },
         .windows_hwnd => |src| blk: {
-            var desc: wgpu.SurfaceDescriptorFromWindowsHWND = undefined;
-            desc.chain.next = null;
-            desc.chain.struct_type = .surface_descriptor_from_windows_hwnd;
-            desc.hinstance = src.hinstance;
-            desc.hwnd = src.hwnd;
+            var desc: wgpu.SurfaceSourceWindowsHWND = .{
+                .chain = .{ .next = null, .struct_type = .surface_source_windows_hwnd },
+                .hinstance = src.hinstance,
+                .hwnd = src.hwnd,
+            };
             break :blk instance.createSurface(.{
                 .next_in_chain = @ptrCast(&desc),
-                .label = if (src.label) |l| l else null,
+                .label = wgpu.StringView.fromSentinel(src.label),
             });
         },
         .xlib => |src| blk: {
-            var desc: wgpu.SurfaceDescriptorFromXlibWindow = undefined;
-            desc.chain.next = null;
-            desc.chain.struct_type = .surface_descriptor_from_xlib_window;
-            desc.display = src.display;
-            desc.window = src.window;
+            var desc: wgpu.SurfaceSourceXlibWindow = .{
+                .chain = .{ .next = null, .struct_type = .surface_source_xlib_window },
+                .display = src.display,
+                .window = src.window,
+            };
             break :blk instance.createSurface(.{
                 .next_in_chain = @ptrCast(&desc),
-                .label = if (src.label) |l| l else null,
+                .label = wgpu.StringView.fromSentinel(src.label),
             });
         },
         .wayland => |src| blk: {
-            var desc: wgpu.SurfaceDescriptorFromWaylandSurface = undefined;
-            desc.chain.next = null;
-            desc.chain.struct_type = .surface_descriptor_from_wayland_surface;
-            desc.display = src.display;
-            desc.surface = src.surface;
-            break :blk instance.createSurface(.{
-                .next_in_chain = @ptrCast(&desc),
-                .label = if (src.label) |l| l else null,
-            });
-        },
-        .canvas_html => |src| blk: {
-            var desc: wgpu.SurfaceDescriptorFromCanvasHTMLSelector = .{
-                .chain = .{ .struct_type = .surface_descriptor_from_canvas_html_selector, .next = null },
-                .selector = src.selector,
+            var desc: wgpu.SurfaceSourceWaylandSurface = .{
+                .chain = .{ .next = null, .struct_type = .surface_source_wayland_surface },
+                .display = src.display,
+                .surface = src.surface,
             };
             break :blk instance.createSurface(.{
-                .next_in_chain = @as(*const wgpu.ChainedStruct, @ptrCast(&desc)),
-                .label = if (src.label) |l| l else null,
+                .next_in_chain = @ptrCast(&desc),
+                .label = wgpu.StringView.fromSentinel(src.label),
             });
         },
+        .canvas_html => unreachable,
     };
 }
 
@@ -1921,18 +1975,19 @@ fn msgSend(obj: anytype, sel_name: [:0]const u8, args: anytype, comptime ReturnT
 }
 
 fn logUnhandledError(
+    _: ?*const wgpu.Device,
     err_type: wgpu.ErrorType,
-    message: ?[*:0]const u8,
-    userdata: ?*anyopaque,
+    message: wgpu.StringView,
+    _: ?*anyopaque,
+    _: ?*anyopaque,
 ) callconv(.c) void {
-    _ = userdata;
+    const msg = message.toSlice();
     switch (err_type) {
-        .no_error => std.log.info("[zgpu] No error: {?s}", .{message}),
-        .validation => std.log.err("[zgpu] Validation: {?s}", .{message}),
-        .out_of_memory => std.log.err("[zgpu] Out of memory: {?s}", .{message}),
-        .device_lost => std.log.err("[zgpu] Device lost: {?s}", .{message}),
-        .internal => std.log.err("[zgpu] Internal error: {?s}", .{message}),
-        .unknown => std.log.err("[zgpu] Unknown error: {?s}", .{message}),
+        .no_error => std.log.info("[zgpu] No error: {s}", .{msg}),
+        .validation => std.log.err("[zgpu] Validation: {s}", .{msg}),
+        .out_of_memory => std.log.err("[zgpu] Out of memory: {s}", .{msg}),
+        .internal => std.log.err("[zgpu] Internal error: {s}", .{msg}),
+        .unknown => std.log.err("[zgpu] Unknown error: {s}", .{msg}),
     }
 
     // Exit the process for easier debugging.

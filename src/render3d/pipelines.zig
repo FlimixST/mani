@@ -296,7 +296,7 @@ fn createSkinComputePipeline(
     const shader = zgpu.createWgslShaderModule(gctx.device, wgsl_skin_morph, "z3d_skin_morph");
     defer shader.release();
     return gctx.createComputePipeline(layout, .{
-        .compute = .{ .module = shader, .entry_point = "cs_main" },
+        .compute = .{ .module = shader, .entry_point = wgpu.StringView.fromSlice("cs_main") },
     });
 }
 
@@ -308,7 +308,7 @@ fn createLightCullPipeline(
     const shader = try compileShader(gpa, gctx.device, wgsl_light_cull, &.{}, "z3d_light_cull");
     defer shader.release();
     return gctx.createComputePipeline(layout, .{
-        .compute = .{ .module = shader, .entry_point = "cs_main" },
+        .compute = .{ .module = shader, .entry_point = wgpu.StringView.fromSlice("cs_main") },
     });
 }
 
@@ -324,13 +324,13 @@ fn createBlurPipeline(
         .blend = null,
     }};
     return gctx.createRenderPipeline(layout, .{
-        .vertex = .{ .module = shader, .entry_point = "vs_main" },
+        .vertex = .{ .module = shader, .entry_point = wgpu.StringView.fromSlice("vs_main") },
         .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .none },
         .depth_stencil = null,
         .multisample = .{ .count = 1 },
         .fragment = &.{
             .module = shader,
-            .entry_point = "fs_main",
+            .entry_point = wgpu.StringView.fromSlice("fs_main"),
             .target_count = color_targets.len,
             .targets = &color_targets,
         },
@@ -361,13 +361,13 @@ fn createPostPipeline(
         .blend = null,
     }};
     return gctx.createRenderPipeline(layout, .{
-        .vertex = .{ .module = shader, .entry_point = "vs_main" },
+        .vertex = .{ .module = shader, .entry_point = wgpu.StringView.fromSlice("vs_main") },
         .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .none },
         .depth_stencil = null,
         .multisample = .{ .count = 1 },
         .fragment = &.{
             .module = shader,
-            .entry_point = "fs_main",
+            .entry_point = wgpu.StringView.fromSlice("fs_main"),
             .target_count = color_targets.len,
             .targets = &color_targets,
         },
@@ -388,17 +388,17 @@ fn createSkyboxPipeline(
         .blend = null,
     }};
     return gctx.createRenderPipeline(layout, .{
-        .vertex = .{ .module = shader, .entry_point = "vs_main" },
+        .vertex = .{ .module = shader, .entry_point = wgpu.StringView.fromSlice("vs_main") },
         .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .none },
         .depth_stencil = &.{
             .format = device_mod.RenderTarget.depth_format,
-            .depth_write_enabled = false,
+            .depth_write_enabled = .false,
             .depth_compare = .less_equal,
         },
         .multisample = .{ .count = msaa_samples },
         .fragment = &.{
             .module = shader,
-            .entry_point = "fs_main",
+            .entry_point = wgpu.StringView.fromSlice("fs_main"),
             .target_count = color_targets.len,
             .targets = &color_targets,
         },
@@ -455,20 +455,20 @@ fn createParticlePipelineFromModule(
     return gctx.createRenderPipeline(layout, .{
         .vertex = .{
             .module = shader,
-            .entry_point = "vs_main",
+            .entry_point = wgpu.StringView.fromSlice("vs_main"),
             .buffer_count = buffers.len,
             .buffers = &buffers,
         },
         .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .none },
         .depth_stencil = &.{
             .format = device_mod.RenderTarget.depth_format,
-            .depth_write_enabled = false,
+            .depth_write_enabled = .false,
             .depth_compare = .less,
         },
         .multisample = .{ .count = msaa_samples },
         .fragment = &.{
             .module = shader,
-            .entry_point = "fs_main",
+            .entry_point = wgpu.StringView.fromSlice("fs_main"),
             .target_count = color_targets.len,
             .targets = &color_targets,
         },
@@ -484,14 +484,14 @@ fn createShadowOpaquePipeline(
     return gctx.createRenderPipeline(layout, .{
         .vertex = .{
             .module = shader,
-            .entry_point = "vs_main",
+            .entry_point = wgpu.StringView.fromSlice("vs_main"),
             .buffer_count = vertex_buffers.len,
             .buffers = &vertex_buffers,
         },
         .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
         .depth_stencil = &.{
             .format = device_mod.RenderTarget.depth_format,
-            .depth_write_enabled = true,
+            .depth_write_enabled = .true,
             .depth_compare = .less,
             .depth_bias = 2,
             .depth_bias_slope_scale = 2.0,
@@ -510,14 +510,14 @@ fn createShadowMaskPipeline(
     return gctx.createRenderPipeline(layout, .{
         .vertex = .{
             .module = shader,
-            .entry_point = "vs_mask",
+            .entry_point = wgpu.StringView.fromSlice("vs_mask"),
             .buffer_count = vertex_buffers.len,
             .buffers = &vertex_buffers,
         },
         .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .none },
         .depth_stencil = &.{
             .format = device_mod.RenderTarget.depth_format,
-            .depth_write_enabled = true,
+            .depth_write_enabled = .true,
             .depth_compare = .less,
             .depth_bias = 2,
             .depth_bias_slope_scale = 2.0,
@@ -525,7 +525,7 @@ fn createShadowMaskPipeline(
         .multisample = .{ .count = 1 },
         .fragment = &.{
             .module = shader,
-            .entry_point = "fs_mask",
+            .entry_point = wgpu.StringView.fromSlice("fs_mask"),
             .target_count = 0,
             .targets = null,
         },
@@ -554,7 +554,7 @@ fn createMeshPipelineFromModule(
     return gctx.createRenderPipeline(layout, .{
         .vertex = .{
             .module = shader,
-            .entry_point = "vs_main",
+            .entry_point = wgpu.StringView.fromSlice("vs_main"),
             .buffer_count = vertex_buffers.len,
             .buffers = &vertex_buffers,
         },
@@ -565,13 +565,13 @@ fn createMeshPipelineFromModule(
         },
         .depth_stencil = &.{
             .format = device_mod.RenderTarget.depth_format,
-            .depth_write_enabled = options.depth_write,
+            .depth_write_enabled = wgpu.OptionalBool.fromBool(options.depth_write),
             .depth_compare = .less,
         },
         .multisample = .{ .count = options.msaa_samples },
         .fragment = &.{
             .module = shader,
-            .entry_point = "fs_main",
+            .entry_point = wgpu.StringView.fromSlice("fs_main"),
             .target_count = color_targets.len,
             .targets = &color_targets,
         },

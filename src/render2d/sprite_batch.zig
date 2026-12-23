@@ -469,7 +469,7 @@ fn createSpritePipeline(
     return gctx.createRenderPipeline(layout, .{
         .vertex = .{
             .module = shader,
-            .entry_point = "vs_main",
+            .entry_point = wgpu.StringView.fromSlice("vs_main"),
             .buffer_count = buffers.len,
             .buffers = &buffers,
         },
@@ -478,7 +478,7 @@ fn createSpritePipeline(
         .multisample = .{ .count = 1 },
         .fragment = &.{
             .module = shader,
-            .entry_point = "fs_main",
+            .entry_point = wgpu.StringView.fromSlice("fs_main"),
             .target_count = color_targets.len,
             .targets = &color_targets,
         },
