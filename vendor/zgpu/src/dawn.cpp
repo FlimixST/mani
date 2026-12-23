@@ -254,7 +254,9 @@ bool dnExportVulkanDmaBufImage(WGPUDevice device, WGPUTexture texture) {
                     static_cast<WaitState*>(userdata)->done = true;
                 },
                 &state);
-            for (int i = 0; i < 4096 && !state.done; ++i) {
+            wgpuDeviceTick(device);
+            for (int i = 0; i < 500 && !state.done; ++i) {
+                usleep(100);
                 wgpuDeviceTick(device);
             }
             wgpuQueueRelease(queue);
