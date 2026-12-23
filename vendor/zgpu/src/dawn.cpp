@@ -237,8 +237,7 @@ bool dnExportVulkanDmaBufImage(WGPUDevice device, WGPUTexture texture) {
 #if defined(__linux__) && defined(__x86_64__)
     if (texture == nullptr) return false;
     dawn::native::vulkan::ExternalImageExportInfoDmaBuf info;
-    const bool ok = dawn::native::vulkan::ExportVulkanImage(
-        texture, VK_IMAGE_LAYOUT_GENERAL, &info);
+    const bool ok = dawn::native::vulkan::ExportVulkanImage(texture, &info);
     for (int fd : info.semaphoreHandles) {
         if (fd >= 0) close(fd);
     }
