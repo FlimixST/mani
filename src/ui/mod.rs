@@ -7,5 +7,5 @@ pub use atlas::{Atlas, AtlasRegion, DirtyBand};
 pub use draw_list::{
     ClipRect, GradientDesc, IconDesc, QuadKind, RectDesc, ShadowDesc, UiDrawList, UiLayer, UiQuad,
 };
-pub use font::{FontAtlas, FontId, FontMetrics, PositionedGlyph, TextBounds};
+pub use font::{FontAtlas, FontId, FontMetrics, FontVariation, PositionedGlyph, TextBounds};
 pub use svg::{SvgCache, SvgError};

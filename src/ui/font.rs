@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
     Weight, Wrap,
 };
+use rustybuzz::ttf_parser::Tag as RbTag;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::Format;
 use thiserror::Error;
 
 use super::atlas::{Atlas, AtlasRegion};
@@ -26,6 +30,13 @@ pub struct FontMetrics {
     pub ascender: f32,
     pub descender: f32,
     pub line_height: f32,
+}
+
+/// OpenType variation axis setting (e.g. `wght`, `wdth`, `opsz`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FontVariation {
+    pub tag: [u8; 4],
+    pub value: f32,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -78,16 +89,20 @@ fn hash_text(utf8: &str) -> u64 {
 struct FaceEntry {
     family: String,
     weight: Weight,
+    font_bytes: Option<Arc<Vec<u8>>>,
+    variations: Vec<FontVariation>,
 }
 
-/// Pure-Rust text shaper and glyph atlas backed by cosmic-text and swash.
+/// Pure-Rust text shaper and glyph atlas backed by cosmic-text, rustybuzz, and swash.
 pub struct FontAtlas {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    var_scale_ctx: ScaleContext,
     families: Vec<FaceEntry>,
-    loaded_files: HashMap<String, (String, Weight)>,
+    loaded_files: HashMap<String, (String, Weight, Arc<Vec<u8>>)>,
     pub atlas: Atlas,
     glyphs: HashMap<CacheKey, CachedGlyph>,
+    var_glyphs: HashMap<(FontId, u16, u16), CachedGlyph>,
     shaped_cache: HashMap<(FontId, u16, u64), CachedRun>,
     next_color_key: u64,
 }
@@ -99,10 +114,12 @@ impl FontAtlas {
         Self {
             font_system,
             swash_cache: SwashCache::new(),
+            var_scale_ctx: ScaleContext::new(),
             families: Vec::new(),
             loaded_files: HashMap::new(),
             atlas: Atlas::new(size, size, 1),
             glyphs: HashMap::new(),
+            var_glyphs: HashMap::new(),
             shaped_cache: HashMap::new(),
             next_color_key: 0x454D_4F4A_0000_0001,
         }
@@ -113,10 +130,12 @@ impl FontAtlas {
         Self {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
+            var_scale_ctx: ScaleContext::new(),
             families: Vec::new(),
             loaded_files: HashMap::new(),
             atlas: Atlas::new(size, size, 1),
             glyphs: HashMap::new(),
+            var_glyphs: HashMap::new(),
             shaped_cache: HashMap::new(),
             next_color_key: 0x454D_4F4A_0000_0001,
         }
@@ -124,12 +143,13 @@ impl FontAtlas {
 
     pub fn clear_cache(&mut self) {
         self.glyphs.clear();
+        self.var_glyphs.clear();
         self.shaped_cache.clear();
         self.atlas.reset();
     }
 
     pub fn load_font_file(&mut self, path: impl AsRef<Path>) -> Result<FontId, FontError> {
-        self.load_font_file_with_weight(path, None)
+        self.load_font_file_with_variations(path, &[])
     }
 
     pub fn load_font_file_with_weight(
@@ -137,24 +157,47 @@ impl FontAtlas {
         path: impl AsRef<Path>,
         weight_override: Option<u16>,
     ) -> Result<FontId, FontError> {
+        if let Some(w) = weight_override {
+            let vars = [FontVariation {
+                tag: *b"wght",
+                value: f32::from(w),
+            }];
+            self.load_font_file_with_variations(path, &vars)
+        } else {
+            self.load_font_file_with_variations(path, &[])
+        }
+    }
+
+    pub fn load_font_file_with_variations(
+        &mut self,
+        path: impl AsRef<Path>,
+        variations: &[FontVariation],
+    ) -> Result<FontId, FontError> {
         let key = path.as_ref().to_string_lossy().into_owned();
-        if let Some((family, default_weight)) = self.loaded_files.get(&key).cloned() {
+        if let Some((family, default_weight, bytes)) = self.loaded_files.get(&key).cloned() {
             let id = self.families.len() as FontId;
-            let weight = weight_override.map(Weight).unwrap_or(default_weight);
-            self.families.push(FaceEntry { family, weight });
+            let weight = weight_from_variations(variations).unwrap_or(default_weight);
+            self.families.push(FaceEntry {
+                family,
+                weight,
+                font_bytes: Some(bytes),
+                variations: variations.to_vec(),
+            });
             return Ok(id);
         }
         let bytes = fs::read(path.as_ref())?;
-        let id = self.load_font_memory_with_weight(bytes, weight_override)?;
-        if let Some(entry) = self.families.get(id as usize) {
+        let id = self.load_font_memory_with_variations(bytes, variations)?;
+        if let Some(entry) = self.families.get(id as usize)
+            && let Some(shared) = entry.font_bytes.as_ref()
+        {
             self.loaded_files
-                .insert(key, (entry.family.clone(), entry.weight));
+                .insert(key, (entry.family.clone(), entry.weight, Arc::clone(shared)));
         }
         Ok(id)
     }
 
     pub fn load_font_memory(&mut self, bytes: Vec<u8>) -> Result<FontId, FontError> {
-        self.load_font_memory_with_weight(bytes, None)
+        self.load_font_memory_with_variations(bytes, &[])
     }
 
     pub fn load_font_memory_with_weight(
@@ -162,12 +205,31 @@ impl FontAtlas {
         bytes: Vec<u8>,
         weight_override: Option<u16>,
     ) -> Result<FontId, FontError> {
+        if let Some(w) = weight_override {
+            let vars = [FontVariation {
+                tag: *b"wght",
+                value: f32::from(w),
+            }];
+            self.load_font_memory_with_variations(bytes, &vars)
+        } else {
+            self.load_font_memory_with_variations(bytes, &[])
+        }
+    }
+
+    pub fn load_font_memory_with_variations(
+        &mut self,
+        bytes: Vec<u8>,
+        variations: &[FontVariation],
+    ) -> Result<FontId, FontError> {
         if bytes.is_empty() {
             return Err(FontError::LoadFailed);
         }
-        let ids = self.font_system.db_mut().load_font_source(
-            cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(bytes)),
-        );
+        let shared = Arc::new(bytes);
+        let db_source: Arc<dyn AsRef<[u8]> + Send + Sync> = shared.clone();
+        let ids = self
+            .font_system
+            .db_mut()
+            .load_font_source(cosmic_text::fontdb::Source::Binary(db_source));
         let face_id = *ids.first().ok_or(FontError::LoadFailed)?;
         let (family_name, face_weight) = self
             .font_system
@@ -186,7 +248,9 @@ impl FontAtlas {
         let id = self.families.len() as FontId;
         self.families.push(FaceEntry {
             family: family_name,
-            weight: weight_override.map(Weight).unwrap_or(face_weight),
+            weight: weight_from_variations(variations).unwrap_or(face_weight),
+            font_bytes: Some(shared),
+            variations: variations.to_vec(),
         });
         Ok(id)
     }
@@ -201,11 +265,29 @@ impl FontAtlas {
     }
 
     pub fn measure_text(&mut self, font_id: FontId, px_size: u16, utf8: &str) -> TextBounds {
-        let px = f32::from(px_size.max(1));
+        let px_key = px_size.max(1);
+        let px = f32::from(px_key);
         let line_height = px * 1.2;
         if utf8.is_empty() {
             return TextBounds {
                 width: 0.0,
+                height: line_height,
+            };
+        }
+
+        let cache_key = (font_id, px_key, hash_text(utf8));
+        if let Some(cached) = self.shaped_cache.get(&cache_key)
+            && cached.atlas_generation == self.atlas.generation
+        {
+            return TextBounds {
+                width: cached.advance,
+                height: line_height,
+            };
+        }
+
+        if let Some(width) = self.measure_variable_text(font_id, px, utf8) {
+            return TextBounds {
+                width,
                 height: line_height,
             };
         }
@@ -254,6 +336,34 @@ impl FontAtlas {
                 });
             }
             return cached.advance;
+        }
+
+        if let Some((advance, relative_glyphs, has_color)) =
+            self.layout_variable_text(font_id, px_key, utf8, svgs.as_deref_mut())
+        {
+            out.reserve(relative_glyphs.len());
+            for rel in &relative_glyphs {
+                out.push(PositionedGlyph {
+                    x: origin_x + rel.x,
+                    y: origin_y + rel.y,
+                    ..*rel
+                });
+            }
+            let final_color_gen = svgs.as_ref().map_or(0, |s| s.atlas.generation);
+            if self.shaped_cache.len() >= SHAPED_CACHE_MAX {
+                self.shaped_cache.clear();
+            }
+            self.shaped_cache.insert(
+                cache_key,
+                CachedRun {
+                    advance,
+                    atlas_generation: self.atlas.generation,
+                    color_atlas_generation: final_color_gen,
+                    has_color,
+                    glyphs: relative_glyphs,
+                },
+            );
+            return advance;
         }
 
         let px = f32::from(px_key);
@@ -310,6 +420,226 @@ impl FontAtlas {
             },
         );
         max_advance
+    }
+
+    fn measure_variable_text(&self, font_id: FontId, px: f32, utf8: &str) -> Option<f32> {
+        let entry = self.families.get(font_id as usize)?;
+        if entry.variations.is_empty() {
+            return None;
+        }
+        let bytes = entry.font_bytes.as_ref()?;
+        let mut face = rustybuzz::Face::from_slice(bytes, 0)?;
+        let rb_vars: Vec<rustybuzz::Variation> = entry
+            .variations
+            .iter()
+            .map(|v| rustybuzz::Variation {
+                tag: RbTag::from_bytes(&v.tag),
+                value: v.value,
+            })
+            .collect();
+        face.set_variations(&rb_vars);
+
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(utf8);
+        let glyph_buf = rustybuzz::shape(&face, &[], buf);
+        if glyph_buf.glyph_infos().iter().any(|info| info.glyph_id == 0) {
+            return None;
+        }
+
+        let upem = face.units_per_em().max(1) as f32;
+        let scale = px / upem;
+        let width: f32 = glyph_buf
+            .glyph_positions()
+            .iter()
+            .map(|pos| (pos.x_advance as f32) * scale)
+            .sum();
+        Some(width)
+    }
+
+    fn layout_variable_text(
+        &mut self,
+        font_id: FontId,
+        px_size: u16,
+        utf8: &str,
+        mut svgs: Option<&mut SvgCache>,
+    ) -> Option<(f32, Vec<PositionedGlyph>, bool)> {
+        let (bytes, variations) = {
+            let entry = self.families.get(font_id as usize)?;
+            if entry.variations.is_empty() {
+                return None;
+            }
+            let bytes = Arc::clone(entry.font_bytes.as_ref()?);
+            (bytes, entry.variations.clone())
+        };
+
+        let mut face = rustybuzz::Face::from_slice(&bytes, 0)?;
+        let rb_vars: Vec<rustybuzz::Variation> = variations
+            .iter()
+            .map(|v| rustybuzz::Variation {
+                tag: RbTag::from_bytes(&v.tag),
+                value: v.value,
+            })
+            .collect();
+        face.set_variations(&rb_vars);
+
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(utf8);
+        let glyph_buf = rustybuzz::shape(&face, &[], buf);
+        let infos = glyph_buf.glyph_infos();
+        // Fall back to cosmic-text when any glyph is missing in this face (e.g. emoji or CJK).
+        if infos.iter().any(|info| info.glyph_id == 0) {
+            return None;
+        }
+
+        let px = f32::from(px_size);
+        let line_height = px * 1.2;
+        let upem = face.units_per_em().max(1) as f32;
+        let scale = px / upem;
+        let asc = f32::from(face.ascender()) * scale;
+        let desc = f32::from(face.descender()) * scale;
+        let baseline_y = ((line_height - (asc - desc)) * 0.5 + asc).round();
+
+        let positions = glyph_buf.glyph_positions();
+        let mut pen_x = 0.0f32;
+        let mut out = Vec::with_capacity(infos.len());
+        let mut has_color = false;
+
+        for (info, pos) in infos.iter().zip(positions.iter()) {
+            let glyph_id = u16::try_from(info.glyph_id).ok()?;
+            let cached = self.get_or_rasterize_variable(
+                font_id,
+                px_size,
+                glyph_id,
+                &bytes,
+                &variations,
+                svgs.as_deref_mut(),
+            );
+            if let Some(g) = cached
+                && g.has_bitmap
+            {
+                if g.is_color {
+                    has_color = true;
+                }
+                let gx = (pen_x + (pos.x_offset as f32) * scale).round() + g.bearing_x;
+                let gy = (baseline_y - (pos.y_offset as f32) * scale).round() - g.bearing_y;
+                out.push(PositionedGlyph {
+                    x: gx,
+                    y: gy,
+                    w: g.region.w as f32,
+                    h: g.region.h as f32,
+                    uv: g.region.uv,
+                    is_color: g.is_color,
+                });
+            }
+            pen_x += (pos.x_advance as f32) * scale;
+        }
+
+        Some((pen_x, out, has_color))
+    }
+
+    fn get_or_rasterize_variable(
+        &mut self,
+        font_id: FontId,
+        px_size: u16,
+        glyph_id: u16,
+        bytes: &[u8],
+        variations: &[FontVariation],
+        svgs: Option<&mut SvgCache>,
+    ) -> Option<CachedGlyph> {
+        let color_gen = svgs.as_ref().map_or(0, |s| s.atlas.generation);
+        let key = (font_id, px_size, glyph_id);
+        if let Some(&cached) = self.var_glyphs.get(&key)
+            && (!cached.is_color || cached.color_atlas_generation == color_gen)
+        {
+            return Some(cached);
+        }
+
+        let font_ref = swash::FontRef::from_index(bytes, 0)?;
+        let swash_vars: Vec<(swash::Tag, f32)> = variations
+            .iter()
+            .map(|v| (swash::tag_from_bytes(&v.tag), v.value))
+            .collect();
+        let mut scaler = self
+            .var_scale_ctx
+            .builder(font_ref)
+            .size(f32::from(px_size))
+            .hint(true)
+            .variations(swash_vars.iter().copied())
+            .build();
+
+        let image = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ])
+        .format(Format::Alpha)
+        .render(&mut scaler, glyph_id)?;
+
+        let w = image.placement.width;
+        let h = image.placement.height;
+        if w == 0 || h == 0 {
+            let empty = CachedGlyph {
+                region: AtlasRegion::default(),
+                bearing_x: 0.0,
+                bearing_y: 0.0,
+                has_bitmap: false,
+                is_color: false,
+                color_atlas_generation: 0,
+            };
+            self.var_glyphs.insert(key, empty);
+            return Some(empty);
+        }
+
+        let cached = match image.content {
+            swash::scale::image::Content::Mask => {
+                let region = self.atlas.allocate(w, h)?;
+                self.atlas.blit(region, &image.data, w as usize);
+                CachedGlyph {
+                    region,
+                    bearing_x: image.placement.left as f32,
+                    bearing_y: image.placement.top as f32,
+                    has_bitmap: true,
+                    is_color: false,
+                    color_atlas_generation: 0,
+                }
+            }
+            swash::scale::image::Content::Color => {
+                let svgs = svgs?;
+                let raw_key = self.next_color_key;
+                self.next_color_key += 1;
+                let region = svgs
+                    .insert_rgba(raw_key, w as u16, h as u16, &image.data)
+                    .ok()?;
+                CachedGlyph {
+                    region,
+                    bearing_x: image.placement.left as f32,
+                    bearing_y: image.placement.top as f32,
+                    has_bitmap: true,
+                    is_color: true,
+                    color_atlas_generation: svgs.atlas.generation,
+                }
+            }
+            swash::scale::image::Content::SubpixelMask => {
+                let mut alpha = Vec::with_capacity((w as usize) * (h as usize));
+                for &[r, g, b, _] in image.data.as_chunks::<4>().0 {
+                    let avg = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
+                    alpha.push(avg as u8);
+                }
+                let region = self.atlas.allocate(w, h)?;
+                self.atlas.blit(region, &alpha, w as usize);
+                CachedGlyph {
+                    region,
+                    bearing_x: image.placement.left as f32,
+                    bearing_y: image.placement.top as f32,
+                    has_bitmap: true,
+                    is_color: false,
+                    color_atlas_generation: 0,
+                }
+            }
+        };
+
+        self.var_glyphs.insert(key, cached);
+        Some(cached)
     }
 
     fn shape_line(&mut self, font_id: FontId, px: f32, line_height: f32, utf8: &str) -> Buffer {
@@ -375,7 +705,9 @@ impl FontAtlas {
                 let svgs = svgs?;
                 let raw_key = self.next_color_key;
                 self.next_color_key += 1;
-                let region = svgs.insert_rgba(raw_key, w as u16, h as u16, &image.data).ok()?;
+                let region = svgs
+                    .insert_rgba(raw_key, w as u16, h as u16, &image.data)
+                    .ok()?;
                 CachedGlyph {
                     region,
                     bearing_x: image.placement.left as f32,
@@ -407,4 +739,11 @@ impl FontAtlas {
         self.glyphs.insert(key, cached);
         Some(cached)
     }
+}
+
+fn weight_from_variations(variations: &[FontVariation]) -> Option<Weight> {
+    variations.iter().find(|v| &v.tag == b"wght").map(|v| {
+        let w = v.value.round().clamp(100.0, 1000.0) as u16;
+        Weight(w)
+    })
 }
