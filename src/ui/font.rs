@@ -9,7 +9,7 @@ use cosmic_text::{
 };
 use rustybuzz::ttf_parser::Tag as RbTag;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::Format;
+use swash::zeno::{Format, Vector};
 use thiserror::Error;
 
 use super::atlas::{Atlas, AtlasRegion};
@@ -102,7 +102,7 @@ pub struct FontAtlas {
     loaded_files: HashMap<String, (String, Weight, Arc<Vec<u8>>)>,
     pub atlas: Atlas,
     glyphs: HashMap<CacheKey, CachedGlyph>,
-    var_glyphs: HashMap<(FontId, u16, u16), CachedGlyph>,
+    var_glyphs: HashMap<(FontId, u16, u16, u8), CachedGlyph>,
     shaped_cache: HashMap<(FontId, u16, u64), CachedRun>,
     next_color_key: u64,
 }
@@ -506,10 +506,14 @@ impl FontAtlas {
 
         for (info, pos) in infos.iter().zip(positions.iter()) {
             let glyph_id = u16::try_from(info.glyph_id).ok()?;
+            let exact_x = pen_x + (pos.x_offset as f32) * scale;
+            let ix = exact_x.floor();
+            let subpx_bin = ((exact_x - ix) * 4.0).floor().clamp(0.0, 3.0) as u8;
             let cached = self.get_or_rasterize_variable(
                 font_id,
                 px_size,
                 glyph_id,
+                subpx_bin,
                 &bytes,
                 &variations,
                 svgs.as_deref_mut(),
@@ -520,7 +524,7 @@ impl FontAtlas {
                 if g.is_color {
                     has_color = true;
                 }
-                let gx = (pen_x + (pos.x_offset as f32) * scale).round() + g.bearing_x;
+                let gx = ix + g.bearing_x;
                 let gy = (baseline_y - (pos.y_offset as f32) * scale).round() - g.bearing_y;
                 out.push(PositionedGlyph {
                     x: gx,
@@ -537,17 +541,19 @@ impl FontAtlas {
         Some((pen_x, out, has_color))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_rasterize_variable(
         &mut self,
         font_id: FontId,
         px_size: u16,
         glyph_id: u16,
+        subpx_bin: u8,
         bytes: &[u8],
         variations: &[FontVariation],
         svgs: Option<&mut SvgCache>,
     ) -> Option<CachedGlyph> {
         let color_gen = svgs.as_ref().map_or(0, |s| s.atlas.generation);
-        let key = (font_id, px_size, glyph_id);
+        let key = (font_id, px_size, glyph_id, subpx_bin);
         if let Some(&cached) = self.var_glyphs.get(&key)
             && (!cached.is_color || cached.color_atlas_generation == color_gen)
         {
@@ -563,16 +569,18 @@ impl FontAtlas {
             .var_scale_ctx
             .builder(font_ref)
             .size(f32::from(px_size))
-            .hint(true)
+            .hint(false)
             .variations(swash_vars.iter().copied())
             .build();
 
+        let subpx_x = f32::from(subpx_bin) * 0.25;
         let image = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
         ])
         .format(Format::Alpha)
+        .offset(Vector::new(subpx_x, 0.0))
         .render(&mut scaler, glyph_id)?;
 
         let w = image.placement.width;
