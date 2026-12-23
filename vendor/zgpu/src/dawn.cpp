@@ -233,16 +233,37 @@ WGPUTexture dnWrapVulkanDmaBufImage(
 #endif
 }
 
-bool dnExportVulkanDmaBufImage(WGPUTexture texture) {
+bool dnExportVulkanDmaBufImage(WGPUDevice device, WGPUTexture texture) {
 #if defined(__linux__) && defined(__x86_64__)
     if (texture == nullptr) return false;
     dawn::native::vulkan::ExternalImageExportInfoDmaBuf info;
-    const bool ok = dawn::native::vulkan::ExportVulkanImage(texture, &info);
+    const bool ok = dawn::native::vulkan::ExportVulkanImage(
+        texture, VK_IMAGE_LAYOUT_GENERAL, &info);
     for (int fd : info.semaphoreHandles) {
         if (fd >= 0) close(fd);
     }
+    if (ok && device != nullptr) {
+        WGPUQueue queue = wgpuDeviceGetQueue(device);
+        if (queue != nullptr) {
+            struct WaitState {
+                bool done;
+            } state = {false};
+            wgpuQueueOnSubmittedWorkDone(
+                queue,
+                0,
+                [](WGPUQueueWorkDoneStatus, void* userdata) {
+                    static_cast<WaitState*>(userdata)->done = true;
+                },
+                &state);
+            for (int i = 0; i < 4096 && !state.done; ++i) {
+                wgpuDeviceTick(device);
+            }
+            wgpuQueueRelease(queue);
+        }
+    }
     return ok;
 #else
+    (void)device;
     (void)texture;
     return false;
 #endif

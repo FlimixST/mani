@@ -1178,7 +1178,7 @@ extern fn dnWrapVulkanDmaBufImage(
     offsets: [*]const u64,
     strides: [*]const u32,
 ) ?wgpu.Texture;
-extern fn dnExportVulkanDmaBufImage(texture: wgpu.Texture) bool;
+extern fn dnExportVulkanDmaBufImage(device: ?wgpu.Device, texture: wgpu.Texture) bool;
 extern fn dnQueryVulkanDmaBufModifiers(
     device: wgpu.Device,
     format: wgpu.TextureFormat,
@@ -1227,9 +1227,9 @@ pub fn wrapVulkanDmaBufImage(
     );
 }
 
-pub fn exportVulkanDmaBufImage(texture: wgpu.Texture) bool {
+pub fn exportVulkanDmaBufImage(device: ?wgpu.Device, texture: wgpu.Texture) bool {
     if (emscripten) return false;
-    return dnExportVulkanDmaBufImage(texture);
+    return dnExportVulkanDmaBufImage(device, texture);
 }
 
 pub fn queryVulkanDmaBufModifiers(
