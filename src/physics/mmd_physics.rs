@@ -5,8 +5,12 @@ use crate::anim::skeleton::Skeleton;
 use rmmd::MMD_TO_METERS;
 use rmmd::pmx::{PmxModel, RigidBodyMode, RigidBodyShape};
 
-const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
+const FIXED_STEP_SECONDS: f32 = 1.0 / 60.0;
 const MAX_STEP_DT_SECONDS: f32 = 1.0 / 30.0;
+const AXIS_LOCK_EPS: f32 = 1e-4;
+const MAX_MOTOR_STIFFNESS: f32 = 60.0;
+const MAX_DYNAMIC_LINVEL: f32 = 15.0;
+const MAX_DYNAMIC_ANGVEL: f32 = 30.0;
 
 #[derive(Copy, Clone, Debug)]
 pub struct MmdPhysicsOptions {
@@ -166,47 +170,58 @@ impl MmdPhysicsWorld {
             let local_a = rigid_body_set[ha].position().inverse() * joint_iso;
             let local_b = rigid_body_set[hb].position().inverse() * joint_iso;
 
-            let mut joint = GenericJointBuilder::new(JointAxesMask::empty())
-                .local_frame1(local_a)
-                .local_frame2(local_b)
-                .limits(
-                    JointAxis::LinX,
-                    [
-                        j.position_min[0] * MMD_TO_METERS,
-                        j.position_max[0] * MMD_TO_METERS,
-                    ],
-                )
-                .limits(
-                    JointAxis::LinY,
-                    [
-                        j.position_min[1] * MMD_TO_METERS,
-                        j.position_max[1] * MMD_TO_METERS,
-                    ],
-                )
-                .limits(
-                    JointAxis::LinZ,
-                    [
-                        -j.position_max[2] * MMD_TO_METERS,
-                        -j.position_min[2] * MMD_TO_METERS,
-                    ],
-                )
-                .limits(JointAxis::AngX, [-j.rotation_max_rad[0], -j.rotation_min_rad[0]])
-                .limits(JointAxis::AngY, [-j.rotation_max_rad[1], -j.rotation_min_rad[1]])
-                .limits(JointAxis::AngZ, [j.rotation_min_rad[2], j.rotation_max_rad[2]])
-                .build();
+            let lin_x = ordered_pair(
+                j.position_min[0] * MMD_TO_METERS,
+                j.position_max[0] * MMD_TO_METERS,
+            );
+            let lin_y = ordered_pair(
+                j.position_min[1] * MMD_TO_METERS,
+                j.position_max[1] * MMD_TO_METERS,
+            );
+            let lin_z = ordered_pair(
+                -j.position_max[2] * MMD_TO_METERS,
+                -j.position_min[2] * MMD_TO_METERS,
+            );
+            let ang_x = ordered_pair(-j.rotation_max_rad[0], -j.rotation_min_rad[0]);
+            let ang_y = ordered_pair(-j.rotation_max_rad[1], -j.rotation_min_rad[1]);
+            let ang_z = ordered_pair(j.rotation_min_rad[2], j.rotation_max_rad[2]);
 
-            let axes = [
-                (JointAxis::LinX, j.spring_position[0]),
-                (JointAxis::LinY, j.spring_position[1]),
-                (JointAxis::LinZ, j.spring_position[2]),
-                (JointAxis::AngX, j.spring_rotation[0]),
-                (JointAxis::AngY, j.spring_rotation[1]),
-                (JointAxis::AngZ, j.spring_rotation[2]),
+            let axis_specs = [
+                (JointAxis::LinX, JointAxesMask::LIN_X, lin_x, j.spring_position[0]),
+                (JointAxis::LinY, JointAxesMask::LIN_Y, lin_y, j.spring_position[1]),
+                (JointAxis::LinZ, JointAxesMask::LIN_Z, lin_z, j.spring_position[2]),
+                (JointAxis::AngX, JointAxesMask::ANG_X, ang_x, j.spring_rotation[0]),
+                (JointAxis::AngY, JointAxesMask::ANG_Y, ang_y, j.spring_rotation[1]),
+                (JointAxis::AngZ, JointAxesMask::ANG_Z, ang_z, j.spring_rotation[2]),
             ];
-            for (axis, stiffness) in axes {
-                if stiffness > 0.0 {
-                    joint.set_motor_position(axis, 0.0, stiffness, 0.5);
+
+            let mut locked_axes = JointAxesMask::empty();
+            for &(_, mask, (lo, hi), _) in &axis_specs {
+                if (hi - lo).abs() <= AXIS_LOCK_EPS && lo.abs() <= AXIS_LOCK_EPS {
+                    locked_axes |= mask;
                 }
+            }
+
+            // Bullet disables contacts between bodies linked by an MMD joint.
+            let mut builder = GenericJointBuilder::new(locked_axes)
+                .contacts_enabled(false)
+                .local_frame1(local_a)
+                .local_frame2(local_b);
+            for &(axis, mask, (lo, hi), _) in &axis_specs {
+                if !locked_axes.contains(mask) {
+                    builder = builder.limits(axis, [lo, hi]);
+                }
+            }
+            let mut joint = builder.build();
+
+            for &(axis, mask, _, raw_stiffness) in &axis_specs {
+                if locked_axes.contains(mask) || raw_stiffness <= 0.0 {
+                    continue;
+                }
+                let stiffness = raw_stiffness.min(MAX_MOTOR_STIFFNESS);
+                let damping = (2.0 * stiffness.sqrt()).max(1.0);
+                joint.set_motor_model(axis, MotorModel::AccelerationBased);
+                joint.set_motor_position(axis, 0.0, stiffness, damping);
             }
             impulse_joint_set.insert(ha, hb, joint, true);
         }
@@ -277,6 +292,8 @@ impl MmdPhysicsWorld {
         let root = model_root.unwrap_or(Mat4::IDENTITY);
         let inv_root = model_root.map(|m| m.inverse()).unwrap_or(Mat4::IDENTITY);
 
+        let mut kinematic_targets: Vec<(RigidBodyHandle, Isometry<Real>, Isometry<Real>)> =
+            Vec::new();
         for entry in &self.bodies {
             if entry.mode != RigidBodyMode::Kinematic {
                 continue;
@@ -289,14 +306,21 @@ impl MmdPhysicsWorld {
                 Mat4::IDENTITY
             };
             let target = mat_to_iso(root * bone_mat * entry.bone_to_body);
-            if let Some(rb) = self.rigid_body_set.get_mut(entry.rb_handle) {
-                rb.set_next_kinematic_position(target);
+            if let Some(rb) = self.rigid_body_set.get(entry.rb_handle) {
+                kinematic_targets.push((entry.rb_handle, *rb.position(), target));
             }
         }
 
         if dt_seconds > 0.0 {
             self.accumulator += dt_seconds.min(MAX_STEP_DT_SECONDS);
-            while self.accumulator >= FIXED_STEP_SECONDS {
+            let substeps = (self.accumulator / FIXED_STEP_SECONDS).floor() as u32;
+            for step_idx in 0..substeps {
+                let alpha = ((step_idx + 1) as f32) / (substeps as f32);
+                for &(handle, start_iso, end_iso) in &kinematic_targets {
+                    if let Some(rb) = self.rigid_body_set.get_mut(handle) {
+                        rb.set_next_kinematic_position(start_iso.lerp_slerp(&end_iso, alpha));
+                    }
+                }
                 self.physics_pipeline.step(
                     &self.gravity,
                     &self.integration_parameters,
@@ -312,6 +336,7 @@ impl MmdPhysicsWorld {
                     &(),
                     &(),
                 );
+                self.clamp_dynamic_bodies(skel, root);
                 self.accumulator -= FIXED_STEP_SECONDS;
             }
         }
@@ -362,6 +387,48 @@ impl MmdPhysicsWorld {
             }
         }
     }
+
+    fn clamp_dynamic_bodies(&mut self, skel: &Skeleton, root: Mat4) {
+        for entry in &self.bodies {
+            if entry.mode == RigidBodyMode::Kinematic {
+                continue;
+            }
+            let Some(rb) = self.rigid_body_set.get_mut(entry.rb_handle) else {
+                continue;
+            };
+            let pos = rb.position().translation.vector;
+            let lv = *rb.linvel();
+            let av = *rb.angvel();
+            if !pos.iter().all(|v| v.is_finite())
+                || !lv.iter().all(|v| v.is_finite())
+                || !av.iter().all(|v| v.is_finite())
+            {
+                let bone_mat = if entry.bone_index >= 0
+                    && (entry.bone_index as usize) < skel.world_matrices.len()
+                {
+                    skel.world_matrices[entry.bone_index as usize]
+                } else {
+                    Mat4::IDENTITY
+                };
+                rb.set_position(mat_to_iso(root * bone_mat * entry.bone_to_body), true);
+                rb.set_linvel(vector![0.0, 0.0, 0.0], true);
+                rb.set_angvel(vector![0.0, 0.0, 0.0], true);
+                continue;
+            }
+            let lin_speed = lv.norm();
+            if lin_speed > MAX_DYNAMIC_LINVEL {
+                rb.set_linvel(lv * (MAX_DYNAMIC_LINVEL / lin_speed), false);
+            }
+            let ang_speed = av.norm();
+            if ang_speed > MAX_DYNAMIC_ANGVEL {
+                rb.set_angvel(av * (MAX_DYNAMIC_ANGVEL / ang_speed), false);
+            }
+        }
+    }
+}
+
+fn ordered_pair(a: f32, b: f32) -> (f32, f32) {
+    if a <= b { (a, b) } else { (b, a) }
 }
 
 fn pmx_euler_to_rh_quat(rot_rad: [f32; 3]) -> Quat {
