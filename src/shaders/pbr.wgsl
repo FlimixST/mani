@@ -176,7 +176,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     let metallic = clamp(mat_u.specular_power.x * mr_sample.b, 0.0, 1.0);
     let roughness = clamp(mat_u.specular_power.y * mr_sample.g, 0.04, 1.0);
 
-    var direct = evalBrdf(n, v, l, base_rgb, metallic, roughness) * frame.light_color.xyz * shadow;
+    var direct = evalBrdf(n, v, l, base_rgb, metallic, roughness) * frame.light_color.xyz * frame.light_color.w * shadow;
 
     if (frame.flags.z > 0.5) {
         let cidx = clusterIndex(in.clip_pos.xy, in.view_depth, frame.inv_viewport, frame.cluster_params);

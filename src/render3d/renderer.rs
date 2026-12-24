@@ -732,6 +732,20 @@ impl Renderer {
         device.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    /// Encodes only the post-processing pass from `render_target` into a caller-owned command encoder.
+    pub fn encode_post_to_view(
+        &mut self,
+        device: &Device,
+        render_target: &RenderTarget,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        world: &World,
+        alpha_mode: SurfaceAlphaMode,
+    ) {
+        self.sync_render_target_bindings(device, render_target);
+        self.encode_post_pass(device, render_target, encoder, output_view, world, alpha_mode);
+    }
+
     /// Encodes the full 3D frame and post-processing into a caller-owned command encoder.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_to_view(

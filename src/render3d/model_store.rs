@@ -466,7 +466,7 @@ impl ModelStore {
             let normal_view = resolve_tex_view(textures, mat.normal_texture, &self.flat_normal_tex);
             let mr_view =
                 resolve_tex_view(textures, mat.metallic_roughness_texture, &self.white_tex);
-            let emissive_view = resolve_tex_view(textures, mat.emissive_texture, &self.black_tex);
+            let emissive_view = resolve_tex_view(textures, mat.emissive_texture, &self.white_tex);
             (normal_view, mr_view, emissive_view)
         };
 
