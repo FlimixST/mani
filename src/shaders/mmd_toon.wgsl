@@ -144,6 +144,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         color = color + mat_u.specular_power.xyz * frame.light_color.rgb * spec * mix(0.25, 1.0, shadow);
     }
 
+    color = applyFog(color, in.view_depth, frame);
+
     if (frame.flags.x > 0.5) {
         return vec4<f32>(color * alpha, alpha);
     }

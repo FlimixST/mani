@@ -220,7 +220,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     let brdf = textureSample(brdf_lut, ibl_sampler, vec2<f32>(ndv, roughness)).rg;
     let specular_ibl = prefiltered * (f0 * brdf.x + vec3<f32>(brdf.y)) * ibl_scale;
 
-    let color = direct + diffuse_ibl + specular_ibl + emissive_rgb;
+    let color = applyFog(direct + diffuse_ibl + specular_ibl + emissive_rgb, in.view_depth, frame);
 
     if (frame.flags.x > 0.5) {
         return vec4<f32>(color * alpha, alpha);

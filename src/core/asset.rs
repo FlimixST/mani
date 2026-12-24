@@ -150,6 +150,7 @@ pub struct Material {
     pub draw_edge: bool,
     pub edge_color: [f32; 4],
     pub edge_size: f32,
+    pub custom_params: [[f32; 4]; 4],
 }
 
 impl Default for Material {
@@ -187,6 +188,7 @@ impl Default for Material {
             draw_edge: false,
             edge_color: [0.0, 0.0, 0.0, 1.0],
             edge_size: 0.0,
+            custom_params: [[0.0; 4]; 4],
         }
     }
 }

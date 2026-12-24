@@ -311,6 +311,21 @@ pub fn create_custom_mesh_pipeline(
     ))
 }
 
+pub fn create_custom_post_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    wgsl_source: &str,
+    msaa_samples: u32,
+) -> Result<wgpu::RenderPipeline, ComposeError> {
+    let post_prefix = if msaa_samples > 1 {
+        POST_PREFIX_MSAA
+    } else {
+        POST_PREFIX_SINGLE
+    };
+    let module = compile_shader(device, wgsl_source, &[post_prefix], "mani-custom-post-shader")?;
+    Ok(create_post_pipeline(device, layout, &module))
+}
+
 fn mesh_vertex_attrs() -> [wgpu::VertexAttribute; 5] {
     [
         wgpu::VertexAttribute {

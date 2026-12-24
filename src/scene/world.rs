@@ -100,6 +100,8 @@ pub struct PostSettings {
     pub glitch: f32,
     pub grain: f32,
     pub time_seconds: f32,
+    pub custom_shader: Option<u32>,
+    pub custom_params: [[f32; 4]; 4],
 }
 
 impl Default for PostSettings {
@@ -123,6 +125,31 @@ impl Default for PostSettings {
             glitch: 0.0,
             grain: 0.0,
             time_seconds: 0.0,
+            custom_shader: None,
+            custom_params: [[0.0; 4]; 4],
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct FogSettings {
+    pub enabled: bool,
+    pub color: [f32; 3],
+    pub start: f32,
+    pub end: f32,
+    pub density: f32,
+    pub exponential: bool,
+}
+
+impl Default for FogSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.05, 0.06, 0.09],
+            start: 10.0,
+            end: 80.0,
+            density: 0.02,
+            exponential: false,
         }
     }
 }
@@ -187,6 +214,7 @@ pub struct World {
     pub sun: DirectionalLight,
     pub post: PostSettings,
     pub sky: SkySettings,
+    pub fog: FogSettings,
     pub shadow_splits: [f32; 3],
     pub clear_color: [f32; 4],
     pub frustum_culling: bool,
@@ -208,6 +236,7 @@ impl World {
             sun: DirectionalLight::default(),
             post: PostSettings::default(),
             sky: SkySettings::default(),
+            fog: FogSettings::default(),
             shadow_splits: [10.0, 35.0, 120.0],
             clear_color: [0.0, 0.0, 0.0, 1.0],
             frustum_culling: true,

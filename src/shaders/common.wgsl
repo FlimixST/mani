@@ -17,9 +17,11 @@ struct FrameUniforms {
     sky_zenith: vec4<f32>,     // xyz = zenith color, w = ibl_intensity
     sky_horizon: vec4<f32>,    // xyz = horizon color, w = sun_disk_size
     sky_ground: vec4<f32>,     // xyz = ground color, w = sky_mode (0=off, 1=procedural, 2=cubemap)
-    flags: vec4<f32>,          // x = premul_output, y = shadows_enabled, z = light_count, w = unused
+    flags: vec4<f32>,          // x = premul_output, y = shadows_enabled, z = light_count, w = time_seconds
     inv_viewport: vec4<f32>,   // x = 1/width, y = 1/height, z = width, w = height
     cluster_params: vec4<f32>, // x = near, y = far, z = log(far/near), w = unused
+    fog_color: vec4<f32>,      // xyz = fog rgb, w = density
+    fog_params: vec4<f32>,     // x = start, y = end, z = mode (0=off, 1=linear, 2=exp2), w = unused
 };
 
 struct GpuLight {
@@ -46,6 +48,7 @@ struct MaterialUniforms {
     sphere_add_factor: vec4<f32>,
     toon_mul_factor: vec4<f32>,
     toon_add_factor: vec4<f32>,
+    custom_params: array<vec4<f32>, 4>,
 };
 
 // Adjugate transpose scaled by determinant sign preserves outward normals under negative scale.
@@ -116,4 +119,20 @@ fn sampleShadow(
         shadow_map, shadow_sampler, uv + vec2<f32>( 0.5,  0.5) * texel, cascade, depth,
     );
     return (s0 + s1 + s2 + s3) * 0.25;
+}
+
+fn applyFog(color: vec3<f32>, view_depth: f32, frame_u: FrameUniforms) -> vec3<f32> {
+    let mode = frame_u.fog_params.z;
+    if (mode < 0.5) {
+        return color;
+    }
+    var factor: f32 = 0.0;
+    if (mode > 1.5) {
+        let d = view_depth * frame_u.fog_color.w;
+        factor = 1.0 - exp(-d * d);
+    } else {
+        let span = max(frame_u.fog_params.y - frame_u.fog_params.x, 1e-4);
+        factor = clamp((view_depth - frame_u.fog_params.x) / span, 0.0, 1.0);
+    }
+    return mix(color, frame_u.fog_color.rgb, clamp(factor, 0.0, 1.0));
 }

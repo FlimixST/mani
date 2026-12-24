@@ -11,6 +11,7 @@ use crate::render3d::ibl::{IblBaker, IblError};
 use crate::render3d::model_store::ModelStore;
 use crate::render3d::pipelines::{
     BlendKind, CustomShaderOptions, PipelineLayouts, PipelineSet, create_custom_mesh_pipeline,
+    create_custom_post_pipeline,
 };
 use crate::render3d::uniforms::{
     BlurUniforms, CLUSTER_COUNT, CLUSTER_X, CLUSTER_Y, CLUSTER_Z, ClusterCullUniforms,
@@ -29,6 +30,11 @@ struct OwnedCustomShader {
     cull_mode: Option<wgpu::Face>,
     blend_kind: BlendKind,
     depth_write: bool,
+    pipeline: wgpu::RenderPipeline,
+}
+
+struct OwnedPostShader {
+    wgsl_source: String,
     pipeline: wgpu::RenderPipeline,
 }
 
@@ -147,7 +153,8 @@ pub struct Renderer {
     instance_scratch: Vec<[f32; 16]>,
     draw_items: Vec<DrawItem>,
     transparent_draws: Vec<TransparentDraw>,
-    custom_shaders: Vec<OwnedCustomShader>,
+    custom_shaders: Vec<Option<OwnedCustomShader>>,
+    custom_post_shaders: Vec<Option<OwnedPostShader>>,
 
     pub shadows_enabled: bool,
 }
@@ -470,6 +477,7 @@ impl Renderer {
             draw_items: Vec::new(),
             transparent_draws: Vec::new(),
             custom_shaders: Vec::new(),
+            custom_post_shaders: Vec::new(),
             shadows_enabled: true,
         })
     }
@@ -579,32 +587,55 @@ impl Renderer {
         let pipelines = PipelineSet::new(dev, &new_layouts, u32::from(samples))?;
 
         let mut rebuilt_custom = Vec::with_capacity(self.custom_shaders.len());
-        for cs in &self.custom_shaders {
-            let opts = CustomShaderOptions {
-                wgsl_source: &cs.wgsl_source,
-                cull_mode: cs.cull_mode,
-                blend_kind: cs.blend_kind,
-                depth_write: cs.depth_write,
-            };
-            let pipeline = create_custom_mesh_pipeline(
-                dev,
-                &new_layouts.mesh,
-                &opts,
-                u32::from(samples),
-            )?;
-            rebuilt_custom.push(OwnedCustomShader {
-                wgsl_source: cs.wgsl_source.clone(),
-                cull_mode: cs.cull_mode,
-                blend_kind: cs.blend_kind,
-                depth_write: cs.depth_write,
-                pipeline,
-            });
+        for slot in &self.custom_shaders {
+            if let Some(cs) = slot {
+                let opts = CustomShaderOptions {
+                    wgsl_source: &cs.wgsl_source,
+                    cull_mode: cs.cull_mode,
+                    blend_kind: cs.blend_kind,
+                    depth_write: cs.depth_write,
+                };
+                let pipeline = create_custom_mesh_pipeline(
+                    dev,
+                    &new_layouts.mesh,
+                    &opts,
+                    u32::from(samples),
+                )?;
+                rebuilt_custom.push(Some(OwnedCustomShader {
+                    wgsl_source: cs.wgsl_source.clone(),
+                    cull_mode: cs.cull_mode,
+                    blend_kind: cs.blend_kind,
+                    depth_write: cs.depth_write,
+                    pipeline,
+                }));
+            } else {
+                rebuilt_custom.push(None);
+            }
+        }
+
+        let mut rebuilt_post = Vec::with_capacity(self.custom_post_shaders.len());
+        for slot in &self.custom_post_shaders {
+            if let Some(ps) = slot {
+                let pipeline = create_custom_post_pipeline(
+                    dev,
+                    &new_layouts.post,
+                    &ps.wgsl_source,
+                    u32::from(samples),
+                )?;
+                rebuilt_post.push(Some(OwnedPostShader {
+                    wgsl_source: ps.wgsl_source.clone(),
+                    pipeline,
+                }));
+            } else {
+                rebuilt_post.push(None);
+            }
         }
 
         self.post_bgl = post_bgl;
         self.layouts = new_layouts;
         self.pipelines = pipelines;
         self.custom_shaders = rebuilt_custom;
+        self.custom_post_shaders = rebuilt_post;
         self.msaa_samples = samples;
         self.post_bg_generation = 0;
         self.sync_render_target_bindings(device, render_target);
@@ -622,15 +653,58 @@ impl Renderer {
             opts,
             u32::from(self.msaa_samples),
         )?;
-        let idx = self.custom_shaders.len() as u32;
-        self.custom_shaders.push(OwnedCustomShader {
+        let entry = OwnedCustomShader {
             wgsl_source: opts.wgsl_source.to_owned(),
             cull_mode: opts.cull_mode,
             blend_kind: opts.blend_kind,
             depth_write: opts.depth_write,
             pipeline,
-        });
+        };
+        if let Some(idx) = self.custom_shaders.iter().position(Option::is_none) {
+            self.custom_shaders[idx] = Some(entry);
+            return Ok(idx as u32);
+        }
+        let idx = self.custom_shaders.len() as u32;
+        self.custom_shaders.push(Some(entry));
         Ok(idx)
+    }
+
+    pub fn unregister_custom_shader(&mut self, id: u32) -> bool {
+        let Some(slot) = self.custom_shaders.get_mut(id as usize) else {
+            return false;
+        };
+        slot.take().is_some()
+    }
+
+    pub fn register_post_shader(
+        &mut self,
+        device: &Device,
+        wgsl_source: &str,
+    ) -> Result<u32, ComposeError> {
+        let pipeline = create_custom_post_pipeline(
+            &device.device,
+            &self.layouts.post,
+            wgsl_source,
+            u32::from(self.msaa_samples),
+        )?;
+        let entry = OwnedPostShader {
+            wgsl_source: wgsl_source.to_owned(),
+            pipeline,
+        };
+        if let Some(idx) = self.custom_post_shaders.iter().position(Option::is_none) {
+            self.custom_post_shaders[idx] = Some(entry);
+            return Ok(idx as u32);
+        }
+        let idx = self.custom_post_shaders.len() as u32;
+        self.custom_post_shaders.push(Some(entry));
+        Ok(idx)
+    }
+
+    pub fn unregister_post_shader(&mut self, id: u32) -> bool {
+        let Some(slot) = self.custom_post_shaders.get_mut(id as usize) else {
+            return false;
+        };
+        slot.take().is_some()
     }
 
     pub fn render_to_surface(
@@ -860,10 +934,28 @@ impl Renderer {
                 premul,
                 if self.shadows_enabled { 1.0 } else { 0.0 },
                 light_count as f32,
-                0.0,
+                world.post.time_seconds,
             ],
             inv_viewport: [1.0 / (w as f32), 1.0 / (h as f32), w as f32, h as f32],
             cluster_params: [near_z, far_z, (far_z / near_z).ln(), 0.0],
+            fog_color: [
+                world.fog.color[0],
+                world.fog.color[1],
+                world.fog.color[2],
+                world.fog.density.max(0.0),
+            ],
+            fog_params: [
+                world.fog.start,
+                world.fog.end,
+                if !world.fog.enabled {
+                    0.0
+                } else if world.fog.exponential {
+                    2.0
+                } else {
+                    1.0
+                },
+                0.0,
+            ],
         };
         device
             .queue
@@ -1043,6 +1135,7 @@ impl Renderer {
                         let pipe = if let Some(cs) = mat.custom_shader {
                             self.custom_shaders
                                 .get(cs as usize)
+                                .and_then(Option::as_ref)
                                 .map_or(&self.pipelines.pipe_pbr_opaque_cull, |s| &s.pipeline)
                         } else if mat.shading == ShadingModel::MmdToon {
                             if mat.double_sided {
@@ -1097,6 +1190,7 @@ impl Renderer {
                     let pipe = if let Some(cs) = mat.custom_shader {
                         self.custom_shaders
                             .get(cs as usize)
+                            .and_then(Option::as_ref)
                             .map_or(&self.pipelines.pipe_pbr_blend_straight, |s| &s.pipeline)
                     } else if mat.shading == ShadingModel::MmdToon {
                         if alpha_mode == SurfaceAlphaMode::Premultiplied {
@@ -1292,6 +1386,7 @@ impl Renderer {
                 if has_bloom { 1.0 } else { 0.0 },
                 0.0,
             ],
+            custom_params: world.post.custom_params,
         };
         device
             .queue
@@ -1310,7 +1405,12 @@ impl Renderer {
             depth_stencil_attachment: None,
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipelines.pipe_post);
+        let post_pipe = world
+            .post
+            .custom_shader
+            .and_then(|id| self.custom_post_shaders.get(id as usize).and_then(Option::as_ref))
+            .map_or(&self.pipelines.pipe_post, |s| &s.pipeline);
+        pass.set_pipeline(post_pipe);
         pass.set_bind_group(0, &self.post_bg, &[]);
         pass.draw(0..3, 0..1);
     }

@@ -6,6 +6,7 @@ struct PostUniforms {
     dof_params: vec4<f32>,   // x = focus_dist, y = focus_range, z = dof_strength, w = time_seconds
     mme_params: vec4<f32>,   // x = ssao_strength, y = ssao_radius, z = chromatic, w = glitch
     extra_params: vec4<f32>, // x = grain, y = tone_mapper, z = has_bloom, w = unused
+    custom_params: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> post_u: PostUniforms;

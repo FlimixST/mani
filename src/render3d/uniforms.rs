@@ -83,6 +83,7 @@ pub struct PostUniforms {
     pub dof_params: [f32; 4],
     pub mme_params: [f32; 4],
     pub extra_params: [f32; 4],
+    pub custom_params: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -103,6 +104,8 @@ pub struct FrameUniforms {
     pub flags: [f32; 4],
     pub inv_viewport: [f32; 4],
     pub cluster_params: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub fog_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -125,6 +128,7 @@ pub struct MaterialUniforms {
     pub sphere_add_factor: [f32; 4],
     pub toon_mul_factor: [f32; 4],
     pub toon_add_factor: [f32; 4],
+    pub custom_params: [[f32; 4]; 4],
 }
 
 const _: () = {
@@ -135,10 +139,10 @@ const _: () = {
     assert!(std::mem::size_of::<ClusterRange>() == 8);
     assert!(std::mem::size_of::<ClusterCullUniforms>() == 160);
     assert!(std::mem::size_of::<BlurUniforms>() == 32);
-    assert!(std::mem::size_of::<PostUniforms>() == 112);
-    assert!(std::mem::size_of::<FrameUniforms>() == 560);
+    assert!(std::mem::size_of::<PostUniforms>() == 176);
+    assert!(std::mem::size_of::<FrameUniforms>() == 592);
     assert!(std::mem::size_of::<ShadowCascadeUniforms>() == 64);
-    assert!(std::mem::size_of::<MaterialUniforms>() == 176);
+    assert!(std::mem::size_of::<MaterialUniforms>() == 240);
 };
 
 pub fn pack_base_vertex(v: Vertex) -> GpuBaseVertex {
@@ -200,6 +204,7 @@ pub fn pack_material_uniforms(mat: &Material) -> MaterialUniforms {
         sphere_add_factor: mat.sphere_add_factor,
         toon_mul_factor: mat.toon_mul_factor,
         toon_add_factor: mat.toon_add_factor,
+        custom_params: mat.custom_params,
     }
 }
 
