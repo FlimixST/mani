@@ -36,6 +36,80 @@ struct BakeParams {
 
 const _: () = assert!(std::mem::size_of::<BakeParams>() == 64);
 
+/// Per-scene IBL cubemap textures (environment, diffuse irradiance, GGX specular prefilter).
+pub struct IblEnv {
+    _env_cube_tex: wgpu::Texture,
+    pub env_cube_view: wgpu::TextureView,
+    env_storage_view: wgpu::TextureView,
+    _irradiance_tex: wgpu::Texture,
+    pub irradiance_view: wgpu::TextureView,
+    irradiance_storage_view: wgpu::TextureView,
+    _prefilter_tex: wgpu::Texture,
+    pub prefilter_view: wgpu::TextureView,
+    prefilter_mip_views: Vec<wgpu::TextureView>,
+    pub has_hdr_env: bool,
+}
+
+impl IblEnv {
+    pub fn new(dev: &wgpu::Device) -> Self {
+        let env_cube_tex = create_cube_tex(dev, "mani-env-cube", ENV_SIZE, 1);
+        let env_cube_view = env_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+        let env_storage_view = env_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+
+        let irradiance_tex = create_cube_tex(dev, "mani-irradiance", IRRADIANCE_SIZE, 1);
+        let irradiance_view = irradiance_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+        let irradiance_storage_view = irradiance_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+
+        let prefilter_tex = create_cube_tex(dev, "mani-prefilter", PREFILTER_SIZE, PREFILTER_MIPS);
+        let prefilter_view = prefilter_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            mip_level_count: Some(PREFILTER_MIPS),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+        let prefilter_mip_views: Vec<wgpu::TextureView> = (0..PREFILTER_MIPS)
+            .map(|mip| {
+                prefilter_tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    array_layer_count: Some(6),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        Self {
+            _env_cube_tex: env_cube_tex,
+            env_cube_view,
+            env_storage_view,
+            _irradiance_tex: irradiance_tex,
+            irradiance_view,
+            irradiance_storage_view,
+            _prefilter_tex: prefilter_tex,
+            prefilter_view,
+            prefilter_mip_views,
+            has_hdr_env: false,
+        }
+    }
+}
+
 /// GPU baker for split-sum IBL: BRDF LUT, diffuse irradiance, and GGX specular prefilter.
 pub struct IblBaker {
     pub sampler: wgpu::Sampler,
@@ -271,6 +345,12 @@ impl IblBaker {
         baker
     }
 
+    pub fn create_env(&self, device: &Device) -> IblEnv {
+        let mut env = IblEnv::new(&device.device);
+        self.bake_procedural_sky_into(device, &SkySettings::default(), &mut env);
+        env
+    }
+
     pub fn bake_procedural_sky(&mut self, device: &Device, sky: &SkySettings) {
         self.has_hdr_env = false;
         let params = BakeParams {
@@ -279,7 +359,34 @@ impl IblBaker {
             ground: [sky.ground_color[0], sky.ground_color[1], sky.ground_color[2], 0.0],
             extra: [0.0, ENV_SIZE as f32, 0.0, 0.0],
         };
-        self.dispatch_env_and_convolve(device, &self.dummy_equirect_view, params);
+        self.dispatch_env_and_convolve(
+            device,
+            &self.dummy_equirect_view,
+            params,
+            &self.env_cube_view,
+            &self.env_storage_view,
+            &self.irradiance_storage_view,
+            &self.prefilter_mip_views,
+        );
+    }
+
+    pub fn bake_procedural_sky_into(&self, device: &Device, sky: &SkySettings, dst: &mut IblEnv) {
+        dst.has_hdr_env = false;
+        let params = BakeParams {
+            zenith: [sky.zenith_color[0], sky.zenith_color[1], sky.zenith_color[2], 0.0],
+            horizon: [sky.horizon_color[0], sky.horizon_color[1], sky.horizon_color[2], 0.0],
+            ground: [sky.ground_color[0], sky.ground_color[1], sky.ground_color[2], 0.0],
+            extra: [0.0, ENV_SIZE as f32, 0.0, 0.0],
+        };
+        self.dispatch_env_and_convolve(
+            device,
+            &self.dummy_equirect_view,
+            params,
+            &dst.env_cube_view,
+            &dst.env_storage_view,
+            &dst.irradiance_storage_view,
+            &dst.prefilter_mip_views,
+        );
     }
 
     /// Loads an equirectangular HDR or LDR image from disk and bakes cubemap, irradiance, and prefilter maps.
@@ -292,57 +399,20 @@ impl IblBaker {
         self.load_equirect_bytes(device, &bytes)
     }
 
+    /// Loads an equirectangular HDR or LDR image from disk into a separate `IblEnv`.
+    pub fn load_equirect_hdr_into(
+        &self,
+        device: &Device,
+        path: impl AsRef<Path>,
+        dst: &mut IblEnv,
+    ) -> Result<(), IblError> {
+        let bytes = std::fs::read(path)?;
+        self.load_equirect_bytes_into(device, &bytes, dst)
+    }
+
     /// Decodes an equirectangular HDR or LDR image from memory and bakes IBL maps.
     pub fn load_equirect_bytes(&mut self, device: &Device, bytes: &[u8]) -> Result<(), IblError> {
-        let dyn_img = image::load_from_memory(bytes)?;
-        let rgba32f = dyn_img.to_rgba32f();
-        let width = rgba32f.width();
-        let height = rgba32f.height();
-        if width == 0 || height == 0 {
-            return Err(IblError::InvalidDimensions);
-        }
-
-        let mut half_pixels: Vec<u16> = Vec::with_capacity((width as usize) * (height as usize) * 4);
-        for &c in rgba32f.as_raw() {
-            let clamped = if c.is_finite() { c.clamp(0.0, 65504.0) } else { 0.0 };
-            half_pixels.push(f32_to_f16(clamped));
-        }
-
-        let equirect_tex = device.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mani-ibl-equirect"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        device.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &equirect_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&half_pixels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 8),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let equirect_view = equirect_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
+        let (_tex, equirect_view) = decode_equirect_texture(device, bytes)?;
         self.has_hdr_env = true;
         let params = BakeParams {
             zenith: [0.0; 4],
@@ -350,15 +420,55 @@ impl IblBaker {
             ground: [0.0; 4],
             extra: [0.0, ENV_SIZE as f32, 1.0, 0.0],
         };
-        self.dispatch_env_and_convolve(device, &equirect_view, params);
+        self.dispatch_env_and_convolve(
+            device,
+            &equirect_view,
+            params,
+            &self.env_cube_view,
+            &self.env_storage_view,
+            &self.irradiance_storage_view,
+            &self.prefilter_mip_views,
+        );
         Ok(())
     }
 
+    /// Decodes an equirectangular HDR or LDR image from memory and bakes IBL maps into `dst`.
+    pub fn load_equirect_bytes_into(
+        &self,
+        device: &Device,
+        bytes: &[u8],
+        dst: &mut IblEnv,
+    ) -> Result<(), IblError> {
+        let (_tex, equirect_view) = decode_equirect_texture(device, bytes)?;
+        dst.has_hdr_env = true;
+        let params = BakeParams {
+            zenith: [0.0; 4],
+            horizon: [0.0; 4],
+            ground: [0.0; 4],
+            extra: [0.0, ENV_SIZE as f32, 1.0, 0.0],
+        };
+        self.dispatch_env_and_convolve(
+            device,
+            &equirect_view,
+            params,
+            &dst.env_cube_view,
+            &dst.env_storage_view,
+            &dst.irradiance_storage_view,
+            &dst.prefilter_mip_views,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_env_and_convolve(
         &self,
         device: &Device,
         equirect_view: &wgpu::TextureView,
         mut params: BakeParams,
+        env_cube_view: &wgpu::TextureView,
+        env_storage_view: &wgpu::TextureView,
+        irradiance_storage_view: &wgpu::TextureView,
+        prefilter_mip_views: &[wgpu::TextureView],
     ) {
         // Pass 1: bake environment cubemap
         params.extra[1] = ENV_SIZE as f32;
@@ -369,7 +479,7 @@ impl IblBaker {
             &device.device,
             equirect_view,
             &self.dummy_cube_view,
-            &self.env_storage_view,
+            env_storage_view,
         );
         self.run_compute(device, &self.pipe_env_cube, &bg_env, ENV_SIZE, 6);
 
@@ -381,13 +491,13 @@ impl IblBaker {
         let bg_irr = self.create_bake_bg(
             &device.device,
             &self.dummy_equirect_view,
-            &self.env_cube_view,
-            &self.irradiance_storage_view,
+            env_cube_view,
+            irradiance_storage_view,
         );
         self.run_compute(device, &self.pipe_irradiance, &bg_irr, IRRADIANCE_SIZE, 6);
 
         // Pass 3: GGX prefilter mip chain
-        for (mip, mip_view) in self.prefilter_mip_views.iter().enumerate() {
+        for (mip, mip_view) in prefilter_mip_views.iter().enumerate() {
             let mip_size = (PREFILTER_SIZE >> mip).max(1);
             let roughness = (mip as f32) / ((PREFILTER_MIPS - 1) as f32);
             params.extra[0] = roughness;
@@ -398,7 +508,7 @@ impl IblBaker {
             let bg_pre = self.create_bake_bg(
                 &device.device,
                 &self.dummy_equirect_view,
-                &self.env_cube_view,
+                env_cube_view,
                 mip_view,
             );
             self.run_compute(device, &self.pipe_prefilter, &bg_pre, mip_size, 6);
@@ -465,6 +575,61 @@ impl IblBaker {
         }
         device.queue.submit(std::iter::once(encoder.finish()));
     }
+}
+
+fn decode_equirect_texture(
+    device: &Device,
+    bytes: &[u8],
+) -> Result<(wgpu::Texture, wgpu::TextureView), IblError> {
+    let dyn_img = image::load_from_memory(bytes)?;
+    let rgba32f = dyn_img.to_rgba32f();
+    let width = rgba32f.width();
+    let height = rgba32f.height();
+    if width == 0 || height == 0 {
+        return Err(IblError::InvalidDimensions);
+    }
+
+    let mut half_pixels: Vec<u16> = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for &c in rgba32f.as_raw() {
+        let clamped = if c.is_finite() { c.clamp(0.0, 65504.0) } else { 0.0 };
+        half_pixels.push(f32_to_f16(clamped));
+    }
+
+    let equirect_tex = device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mani-ibl-equirect"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    device.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &equirect_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&half_pixels),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 8),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let equirect_view = equirect_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    Ok((equirect_tex, equirect_view))
 }
 
 fn create_cube_tex(

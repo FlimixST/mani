@@ -31,6 +31,8 @@ struct InstanceIn {
     @location(5) model_c1: vec4<f32>,
     @location(6) model_c2: vec4<f32>,
     @location(7) model_c3: vec4<f32>,
+    @location(9) color_tint: vec4<f32>,
+    @location(10) emissive_add: vec4<f32>,
 };
 
 struct VertexOut {
@@ -40,6 +42,8 @@ struct VertexOut {
     @location(2) uv: vec2<f32>,
     @location(3) view_depth: f32,
     @location(4) world_tangent: vec4<f32>,
+    @location(5) inst_color: vec4<f32>,
+    @location(6) inst_emissive: vec4<f32>,
 };
 
 fn perturbNormal(
@@ -116,6 +120,8 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     );
     out.uv = in.uv;
     out.view_depth = -(frame.view * world_p).z;
+    out.inst_color = inst.color_tint;
+    out.inst_emissive = inst.emissive_add;
     return out;
 }
 
@@ -143,14 +149,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     let n_vtx = select(n_base, n_vtx_raw / max(n_vtx_len, 1e-5), n_vtx_len > 1e-5);
     let n_mapped = select(n_deriv, n_vtx, has_vtx_tangent);
 
-    let alpha = tex.a * mat_u.base_color.a;
+    let alpha = tex.a * mat_u.base_color.a * in.inst_color.a;
     if (alpha < mat_u.ambient_color.w) {
         discard;
     }
 
     // sRGB textures are decoded to linear by hardware rgba8_unorm_srgb views.
-    let base_rgb = max(tex.rgb, vec3<f32>(0.0)) * mat_u.base_color.rgb;
-    let emissive_rgb = max(emissive_sample, vec3<f32>(0.0)) * mat_u.ambient_color.xyz;
+    let base_rgb = max(tex.rgb, vec3<f32>(0.0)) * mat_u.base_color.rgb * in.inst_color.rgb;
+    let emissive_rgb = max(emissive_sample, vec3<f32>(0.0)) * mat_u.ambient_color.xyz + in.inst_emissive.rgb;
 
     // Unlit shading model bypasses lighting.
     if (mat_u.params.w > 1.5) {

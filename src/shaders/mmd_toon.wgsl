@@ -25,6 +25,8 @@ struct InstanceIn {
     @location(5) model_c1: vec4<f32>,
     @location(6) model_c2: vec4<f32>,
     @location(7) model_c3: vec4<f32>,
+    @location(9) color_tint: vec4<f32>,
+    @location(10) emissive_add: vec4<f32>,
 };
 
 struct VertexOut {
@@ -33,6 +35,8 @@ struct VertexOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) view_depth: f32,
+    @location(4) inst_color: vec4<f32>,
+    @location(5) inst_emissive: vec4<f32>,
 };
 
 fn computeTexMulFactor(tex_color: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
@@ -57,6 +61,8 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), wn_raw / wn_len, wn_len > 1e-6);
     out.uv = in.uv;
     out.view_depth = -(frame.view * world_p).z;
+    out.inst_color = inst.color_tint;
+    out.inst_emissive = inst.emissive_add;
     return out;
 }
 
@@ -86,7 +92,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     let ln = clamp((ndl * 0.5 + 0.5) * mix(0.35, 1.0, shadow), 0.01, 0.99);
     let toon_raw = textureSample(toon_tex, linear_sampler, vec2<f32>(0.5, 1.0 - ln)).rgb;
 
-    let alpha = tex.a * mat_u.base_color.a;
+    let alpha = tex.a * mat_u.base_color.a * in.inst_color.a;
     if (alpha < mat_u.ambient_color.w) {
         discard;
     }
@@ -96,7 +102,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
 
     // Preserve HDR directional light intensity for bloom and tonemapping.
     var color = max(
-        mat_u.base_color.rgb * frame.light_color.rgb + mat_u.ambient_color.rgb * frame.ambient_color.rgb,
+        mat_u.base_color.rgb * in.inst_color.rgb * frame.light_color.rgb + mat_u.ambient_color.rgb * frame.ambient_color.rgb,
         vec3<f32>(0.0),
     );
     color = color * tex_rgb;
@@ -144,7 +150,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         color = color + mat_u.specular_power.xyz * frame.light_color.rgb * spec * mix(0.25, 1.0, shadow);
     }
 
-    color = applyFog(color, in.view_depth, frame);
+    color = applyFog(color + in.inst_emissive.rgb, in.view_depth, frame);
 
     if (frame.flags.x > 0.5) {
         return vec4<f32>(color * alpha, alpha);

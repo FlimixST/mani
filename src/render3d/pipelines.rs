@@ -356,7 +356,7 @@ fn mesh_vertex_attrs() -> [wgpu::VertexAttribute; 5] {
     ]
 }
 
-fn instance_matrix_attrs() -> [wgpu::VertexAttribute; 4] {
+fn instance_attrs() -> [wgpu::VertexAttribute; 6] {
     [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x4,
@@ -378,6 +378,16 @@ fn instance_matrix_attrs() -> [wgpu::VertexAttribute; 4] {
             offset: 48,
             shader_location: 7,
         },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 64,
+            shader_location: 9,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 80,
+            shader_location: 10,
+        },
     ]
 }
 
@@ -388,7 +398,7 @@ fn create_mesh_pipeline(
     opts: MeshPipelineOptions,
 ) -> wgpu::RenderPipeline {
     let v_attrs = mesh_vertex_attrs();
-    let i_attrs = instance_matrix_attrs();
+    let i_attrs = instance_attrs();
     let blend = match opts.blend_kind {
         BlendKind::None => None,
         BlendKind::Straight => Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -409,7 +419,7 @@ fn create_mesh_pipeline(
                     attributes: &v_attrs,
                 },
                 wgpu::VertexBufferLayout {
-                    array_stride: 64,
+                    array_stride: 96,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &i_attrs,
                 },
@@ -454,7 +464,7 @@ fn create_shadow_pipeline(
     masked: bool,
 ) -> wgpu::RenderPipeline {
     let v_attrs = mesh_vertex_attrs();
-    let i_attrs = instance_matrix_attrs();
+    let i_attrs = instance_attrs();
     let fragment = if masked {
         Some(wgpu::FragmentState {
             module,
@@ -484,7 +494,7 @@ fn create_shadow_pipeline(
                     attributes: &v_attrs[..4],
                 },
                 wgpu::VertexBufferLayout {
-                    array_stride: 64,
+                    array_stride: 96,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &i_attrs,
                 },

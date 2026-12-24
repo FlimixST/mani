@@ -7,7 +7,7 @@ use crate::core::surface::AlphaMode as SurfaceAlphaMode;
 use crate::gpu::buffer::DynamicBuffer;
 use crate::gpu::device::{Device, GpuError, RenderTarget, SurfaceTarget};
 use crate::gpu::shader::ComposeError;
-use crate::render3d::ibl::{IblBaker, IblError};
+use crate::render3d::ibl::{IblBaker, IblEnv, IblError};
 use crate::render3d::model_store::ModelStore;
 use crate::render3d::pipelines::{
     BlendKind, CustomShaderOptions, PipelineLayouts, PipelineSet, create_custom_mesh_pipeline,
@@ -47,12 +47,27 @@ pub struct TransparentDraw {
     pub sort_dist_sq: f32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuInstance {
+    model: [f32; 16],
+    color_tint: [f32; 4],
+    emissive_add: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GpuInstance>() == 96);
+
 #[derive(Copy, Clone)]
 struct PendingInstance {
     model_id: ModelId,
     culled: bool,
-    matrix: [f32; 16],
+    gpu: GpuInstance,
     world_center: Vec3,
+}
+
+struct OwnedIblEnv {
+    env: IblEnv,
+    frame_bg: wgpu::BindGroup,
 }
 
 #[derive(Copy, Clone)]
@@ -146,15 +161,17 @@ pub struct Renderer {
     layouts: PipelineLayouts,
     pipelines: PipelineSet,
 
-    instance_buffer: DynamicBuffer<[f32; 16]>,
+    instance_buffer: DynamicBuffer<GpuInstance>,
     particle_buffer: DynamicBuffer<GpuParticle>,
 
     pending_instances: Vec<PendingInstance>,
-    instance_scratch: Vec<[f32; 16]>,
+    instance_scratch: Vec<GpuInstance>,
     draw_items: Vec<DrawItem>,
     transparent_draws: Vec<TransparentDraw>,
     custom_shaders: Vec<Option<OwnedCustomShader>>,
     custom_post_shaders: Vec<Option<OwnedPostShader>>,
+    ibl_envs: Vec<Option<OwnedIblEnv>>,
+    active_ibl: Option<u32>,
 
     pub shadows_enabled: bool,
 }
@@ -478,6 +495,8 @@ impl Renderer {
             transparent_draws: Vec::new(),
             custom_shaders: Vec::new(),
             custom_post_shaders: Vec::new(),
+            ibl_envs: Vec::new(),
+            active_ibl: None,
             shadows_enabled: true,
         })
     }
@@ -548,6 +567,133 @@ impl Renderer {
 
     pub fn bake_procedural_sky_ibl(&mut self, device: &Device, sky: &SkySettings) {
         self.ibl.bake_procedural_sky(device, sky);
+    }
+
+    /// Allocates a cached per-scene IBL environment and its frame bind group.
+    pub fn create_ibl(&mut self, device: &Device) -> u32 {
+        let env = self.ibl.create_env(device);
+        let frame_bg = self.build_frame_bg(
+            &device.device,
+            &env.irradiance_view,
+            &env.prefilter_view,
+            &env.env_cube_view,
+        );
+        let owned = OwnedIblEnv { env, frame_bg };
+        if let Some(slot) = self.ibl_envs.iter().position(Option::is_none) {
+            self.ibl_envs[slot] = Some(owned);
+            slot as u32
+        } else {
+            let id = self.ibl_envs.len() as u32;
+            self.ibl_envs.push(Some(owned));
+            id
+        }
+    }
+
+    pub fn destroy_ibl(&mut self, id: u32) -> bool {
+        let Some(slot) = self.ibl_envs.get_mut(id as usize) else {
+            return false;
+        };
+        if self.active_ibl == Some(id) {
+            self.active_ibl = None;
+        }
+        slot.take().is_some()
+    }
+
+    pub fn bake_sky_ibl(&mut self, device: &Device, id: u32, sky: &SkySettings) -> bool {
+        let Some(Some(owned)) = self.ibl_envs.get_mut(id as usize) else {
+            return false;
+        };
+        self.ibl.bake_procedural_sky_into(device, sky, &mut owned.env);
+        true
+    }
+
+    pub fn load_hdr_ibl(
+        &mut self,
+        device: &Device,
+        id: u32,
+        path: impl AsRef<Path>,
+    ) -> Result<(), IblError> {
+        let Some(Some(owned)) = self.ibl_envs.get_mut(id as usize) else {
+            return Ok(());
+        };
+        self.ibl.load_equirect_hdr_into(device, path, &mut owned.env)
+    }
+
+    pub fn set_active_ibl(&mut self, id: Option<u32>) {
+        self.active_ibl = id;
+    }
+
+    fn build_frame_bg(
+        &self,
+        dev: &wgpu::Device,
+        irradiance_view: &wgpu::TextureView,
+        prefilter_view: &wgpu::TextureView,
+        env_cube_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mani-frame-bg"),
+            layout: &self._frame_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.frame_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self._shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self._shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(irradiance_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(prefilter_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.ibl.brdf_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.ibl.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: self._cluster_ranges_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: self._cluster_indices_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(env_cube_view),
+                },
+            ],
+        })
+    }
+
+    fn active_frame_bg(&self) -> &wgpu::BindGroup {
+        self.active_ibl
+            .and_then(|id| self.ibl_envs.get(id as usize))
+            .and_then(Option::as_ref)
+            .map_or(&self.frame_bg, |owned| &owned.frame_bg)
+    }
+
+    fn active_has_hdr_env(&self) -> bool {
+        self.active_ibl
+            .and_then(|id| self.ibl_envs.get(id as usize))
+            .and_then(Option::as_ref)
+            .map_or(self.ibl.has_hdr_env, |owned| owned.env.has_hdr_env)
     }
 
     pub fn blurred_scene_view(&self) -> &wgpu::TextureView {
@@ -882,7 +1028,7 @@ impl Renderer {
         };
         let sky_mode = if !world.sky.enabled {
             0.0
-        } else if self.ibl.has_hdr_env {
+        } else if self.active_has_hdr_env() {
             2.0
         } else {
             1.0
@@ -1101,7 +1247,7 @@ impl Renderer {
 
             if world.sky.enabled {
                 pass.set_pipeline(&self.pipelines.pipe_skybox);
-                pass.set_bind_group(0, &self.frame_bg, &[]);
+                pass.set_bind_group(0, self.active_frame_bg(), &[]);
                 pass.draw(0..3, 0..1);
             }
 
@@ -1150,7 +1296,7 @@ impl Renderer {
                         };
 
                         pass.set_pipeline(pipe);
-                        pass.set_bind_group(0, &self.frame_bg, &[]);
+                        pass.set_bind_group(0, self.active_frame_bg(), &[]);
                         pass.set_bind_group(1, &mat.bind_group, &[]);
                         pass.draw_indexed(
                             sm.first_index..sm.first_index + sm.index_count,
@@ -1165,7 +1311,7 @@ impl Renderer {
                                 &self.pipelines.pipe_mmd_edge_straight
                             };
                             pass.set_pipeline(edge_pipe);
-                            pass.set_bind_group(0, &self.frame_bg, &[]);
+                            pass.set_bind_group(0, self.active_frame_bg(), &[]);
                             pass.set_bind_group(1, &mat.bind_group, &[]);
                             pass.draw_indexed(
                                 sm.first_index..sm.first_index + sm.index_count,
@@ -1204,7 +1350,7 @@ impl Renderer {
                         &self.pipelines.pipe_pbr_blend_straight
                     };
                     pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, &self.frame_bg, &[]);
+                    pass.set_bind_group(0, self.active_frame_bg(), &[]);
                     pass.set_bind_group(1, &mat.bind_group, &[]);
                     pass.set_vertex_buffer(0, model.skinned_vertex_buffer.slice(..));
                     pass.set_index_buffer(model.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1231,7 +1377,7 @@ impl Renderer {
                 if !all_particles.is_empty() {
                     self.particle_buffer.upload(device, &all_particles);
                     if let Some(pbuf) = self.particle_buffer.buffer() {
-                        pass.set_bind_group(0, &self.frame_bg, &[]);
+                        pass.set_bind_group(0, self.active_frame_bg(), &[]);
                         pass.set_vertex_buffer(0, pbuf.slice(..));
                         for (start, count, additive) in ranges {
                             let pipe = if additive {
@@ -1533,7 +1679,11 @@ impl Renderer {
             self.pending_instances.push(PendingInstance {
                 model_id: node.model,
                 culled,
-                matrix: node.world_matrix.to_cols_array(),
+                gpu: GpuInstance {
+                    model: node.world_matrix.to_cols_array(),
+                    color_tint: node.color_tint,
+                    emissive_add: node.emissive_add,
+                },
                 world_center: center,
             });
         }
@@ -1554,7 +1704,7 @@ impl Renderer {
             while i < self.pending_instances.len() && self.pending_instances[i].model_id == model_id
             {
                 let inst = self.pending_instances[i];
-                self.instance_scratch.push(inst.matrix);
+                self.instance_scratch.push(inst.gpu);
                 if !inst.culled {
                     visible_count += 1;
                 }
