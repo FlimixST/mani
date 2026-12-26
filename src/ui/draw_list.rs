@@ -34,6 +34,25 @@ pub struct UiQuad {
 
 const _: () = assert!(std::mem::size_of::<UiQuad>() == 128);
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UiShaderId {
+    pub(crate) index: u32,
+    pub(crate) generation: u32,
+}
+
+impl UiShaderId {
+    pub const fn is_valid(self) -> bool {
+        self.generation != 0
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CustomQuadMeta {
+    pub quad_index: u32,
+    pub shader_id: UiShaderId,
+    pub tex_slot: u32,
+}
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ClipRect {
     pub x: f32,
@@ -155,6 +174,39 @@ impl Default for GradientDesc {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ShaderQuadDesc {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub shader_id: UiShaderId,
+    pub color: [f32; 4],
+    pub extra: [f32; 4],
+    pub radii: [f32; 4],
+    pub params: [f32; 4],
+    pub uv: [f32; 4],
+    pub texture: Option<wgpu::TextureView>,
+}
+
+impl Default for ShaderQuadDesc {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            shader_id: UiShaderId::default(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            extra: [0.0; 4],
+            radii: [0.0; 4],
+            params: [0.0; 4],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            texture: None,
+        }
+    }
+}
+
 pub fn clamp_radii(radii: [f32; 4], w: f32, h: f32) -> [f32; 4] {
     let max_r = (w * 0.5).min(h * 0.5).max(0.0);
     [
@@ -169,6 +221,7 @@ pub fn clamp_radii(radii: [f32; 4], w: f32, h: f32) -> [f32; 4] {
 pub struct UiDrawList {
     quads: Vec<UiQuad>,
     pub external_views: Vec<wgpu::TextureView>,
+    custom_quads: Vec<CustomQuadMeta>,
     glyph_scratch: Vec<PositionedGlyph>,
     clip_stack: [[f32; 4]; MAX_CLIP_DEPTH],
     clip_radii_stack: [[f32; 4]; MAX_CLIP_DEPTH],
@@ -187,6 +240,7 @@ impl UiDrawList {
         Self {
             quads: Vec::new(),
             external_views: Vec::new(),
+            custom_quads: Vec::new(),
             glyph_scratch: Vec::new(),
             clip_stack: [[-1e6, -1e6, 1e6, 1e6]; MAX_CLIP_DEPTH],
             clip_radii_stack: [[0.0; 4]; MAX_CLIP_DEPTH],
@@ -198,12 +252,17 @@ impl UiDrawList {
     pub fn clear(&mut self) {
         self.quads.clear();
         self.external_views.clear();
+        self.custom_quads.clear();
         self.clip_depth = 0;
         self.clip_overflow = 0;
     }
 
     pub fn slice(&self) -> &[UiQuad] {
         &self.quads
+    }
+
+    pub(crate) fn custom_quads(&self) -> &[CustomQuadMeta] {
+        &self.custom_quads
     }
 
     pub fn push_clip(&mut self, rect: ClipRect) {
@@ -336,6 +395,19 @@ impl UiDrawList {
         });
     }
 
+    fn register_external_view(&mut self, texture_view: wgpu::TextureView) -> u32 {
+        if let Some(idx) = self
+            .external_views
+            .iter()
+            .position(|existing| existing == &texture_view)
+        {
+            (idx + 1) as u32
+        } else {
+            self.external_views.push(texture_view);
+            self.external_views.len() as u32
+        }
+    }
+
     pub fn add_external_texture(
         &mut self,
         texture_view: wgpu::TextureView,
@@ -343,19 +415,10 @@ impl UiDrawList {
         desc: IconDesc,
         force_opaque: bool,
     ) {
-        if desc.w <= 0.0 || desc.h <= 0.0 {
+        if desc.w <= 0.0 || desc.h <= 0.0 || self.quads.len() >= MAX_UI_QUADS as usize {
             return;
         }
-        let slot = if let Some(idx) = self
-            .external_views
-            .iter()
-            .position(|existing| existing == &texture_view)
-        {
-            idx + 1
-        } else {
-            self.external_views.push(texture_view);
-            self.external_views.len()
-        };
+        let slot = self.register_external_view(texture_view);
         self.push_quad(UiQuad {
             rect: [desc.x, desc.y, desc.w, desc.h],
             uv_rect: uv,
@@ -370,6 +433,37 @@ impl UiDrawList {
                 0.0,
                 slot as f32,
             ],
+        });
+    }
+
+    /// Records a quad rendered with a custom fragment shader registered on `UiRenderer`.
+    pub fn add_shader_quad(&mut self, desc: ShaderQuadDesc) {
+        if desc.w <= 0.0
+            || desc.h <= 0.0
+            || !desc.shader_id.is_valid()
+            || self.quads.len() >= MAX_UI_QUADS as usize
+        {
+            return;
+        }
+        let tex_slot = match desc.texture {
+            Some(view) => self.register_external_view(view),
+            None => 0,
+        };
+        let quad_index = self.quads.len() as u32;
+        self.push_quad(UiQuad {
+            rect: [desc.x, desc.y, desc.w, desc.h],
+            uv_rect: desc.uv,
+            color: desc.color,
+            border_color: desc.extra,
+            radii: clamp_radii(desc.radii, desc.w, desc.h),
+            clip_rect: self.current_clip(),
+            clip_radii: self.current_clip_radii(),
+            params: desc.params,
+        });
+        self.custom_quads.push(CustomQuadMeta {
+            quad_index,
+            shader_id: desc.shader_id,
+            tex_slot,
         });
     }
 

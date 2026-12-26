@@ -1,12 +1,27 @@
 use bytemuck::{Pod, Zeroable};
+use thiserror::Error;
 
 use crate::core::surface::AlphaMode;
 use crate::gpu::buffer::DynamicBuffer;
 use crate::gpu::device::{Device, GpuError, SurfaceTarget};
 use crate::ui::atlas::Atlas;
-use crate::ui::draw_list::{MAX_UI_QUADS, UiLayer, UiQuad};
+use crate::ui::draw_list::{CustomQuadMeta, MAX_UI_QUADS, UiLayer, UiQuad};
+pub use crate::ui::draw_list::UiShaderId;
 
 const WGSL_UI_QUAD: &str = include_str!("../shaders/ui_quad.wgsl");
+const WGSL_UI_CUSTOM_TEMPLATE: &str = include_str!("../shaders/ui_custom_template.wgsl");
+const USER_SHADER_MARKER: &str = "// __USER_UI_SHADER__";
+const MAX_CUSTOM_SHADERS: usize = 256;
+
+#[derive(Debug, Error)]
+pub enum UiShaderError {
+    #[error("UI shader source is empty")]
+    EmptySource,
+    #[error("maximum number of custom UI shaders ({MAX_CUSTOM_SHADERS}) reached")]
+    TooManyShaders,
+    #[error("UI shader compilation failed: {0}")]
+    Validation(String),
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
@@ -25,9 +40,28 @@ struct AtlasGpuTex {
     uploaded_version: u64,
 }
 
+struct OwnedUiShader {
+    pipe_straight: wgpu::RenderPipeline,
+    pipe_premul: wgpu::RenderPipeline,
+}
+
+struct CustomShaderSlot {
+    generation: u32,
+    entry: Option<OwnedUiShader>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PlannedRun {
+    start: u32,
+    count: u32,
+    shader_id: Option<UiShaderId>,
+    tex_slot: u32,
+}
+
 struct DrawRun {
     start: u32,
     count: u32,
+    shader_id: Option<UiShaderId>,
     external_bg: Option<wgpu::BindGroup>,
 }
 
@@ -39,11 +73,15 @@ pub struct UiRenderer {
     glyph_tex: AtlasGpuTex,
     icon_tex: AtlasGpuTex,
     bgl: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
     bg: wgpu::BindGroup,
     pipe_straight: wgpu::RenderPipeline,
     pipe_premul: wgpu::RenderPipeline,
     quad_buffer: DynamicBuffer<UiQuad>,
+    planned_runs: Vec<PlannedRun>,
     draw_runs: Vec<DrawRun>,
+    custom_shaders: Vec<CustomShaderSlot>,
+    time_sec: f32,
 }
 
 impl UiRenderer {
@@ -119,7 +157,7 @@ impl UiRenderer {
                 ],
             });
 
-        let layout = device
+        let pipeline_layout = device
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("mani-ui-layout"),
@@ -127,8 +165,20 @@ impl UiRenderer {
                 push_constant_ranges: &[],
             });
 
-        let pipe_straight = create_ui_pipeline(&device.device, &layout, AlphaMode::Opaque);
-        let pipe_premul = create_ui_pipeline(&device.device, &layout, AlphaMode::Premultiplied);
+        let shader = device
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("mani-ui-quad"),
+                source: wgpu::ShaderSource::Wgsl(WGSL_UI_QUAD.into()),
+            });
+        let pipe_straight =
+            create_ui_pipeline_from_module(&device.device, &pipeline_layout, &shader, AlphaMode::Opaque);
+        let pipe_premul = create_ui_pipeline_from_module(
+            &device.device,
+            &pipeline_layout,
+            &shader,
+            AlphaMode::Premultiplied,
+        );
 
         let mut quad_buffer =
             DynamicBuffer::new(wgpu::BufferUsages::VERTEX, Some("mani-ui-quads"));
@@ -149,12 +199,99 @@ impl UiRenderer {
             glyph_tex,
             icon_tex,
             bgl,
+            pipeline_layout,
             bg,
             pipe_straight,
             pipe_premul,
             quad_buffer,
+            planned_runs: Vec::new(),
             draw_runs: Vec::new(),
+            custom_shaders: Vec::new(),
+            time_sec: 0.0,
         }
+    }
+
+    /// Compiles and registers a custom fragment shader spliced into the UI quad template.
+    ///
+    /// The WGSL source must define `fn ui_shader(in: UiShaderInput) -> vec4<f32>` returning
+    /// straight-alpha RGBA. Validation errors are returned instead of panicking.
+    pub fn register_shader(
+        &mut self,
+        device: &Device,
+        wgsl_source: &str,
+    ) -> Result<UiShaderId, UiShaderError> {
+        if wgsl_source.trim().is_empty() {
+            return Err(UiShaderError::EmptySource);
+        }
+
+        let composed = compose_custom_ui_wgsl(wgsl_source);
+        let entry = compile_custom_ui_shader(&device.device, &self.pipeline_layout, &composed)?;
+
+        if let Some((idx, slot)) = self
+            .custom_shaders
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.entry.is_none())
+        {
+            slot.entry = Some(entry);
+            return Ok(UiShaderId {
+                index: idx as u32,
+                generation: slot.generation,
+            });
+        }
+
+        if self.custom_shaders.len() >= MAX_CUSTOM_SHADERS {
+            return Err(UiShaderError::TooManyShaders);
+        }
+        let index = self.custom_shaders.len() as u32;
+        self.custom_shaders.push(CustomShaderSlot {
+            generation: 1,
+            entry: Some(entry),
+        });
+        Ok(UiShaderId {
+            index,
+            generation: 1,
+        })
+    }
+
+    /// Removes a previously registered custom UI shader. Returns false if the ID is invalid or stale.
+    pub fn unregister_shader(&mut self, id: UiShaderId) -> bool {
+        if !id.is_valid() {
+            return false;
+        }
+        let Some(slot) = self.custom_shaders.get_mut(id.index as usize) else {
+            return false;
+        };
+        if slot.generation != id.generation || slot.entry.is_none() {
+            return false;
+        }
+        slot.entry = None;
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        true
+    }
+
+    /// Sets elapsed time in seconds exposed as `in.time` in custom UI shaders.
+    pub fn set_time(&mut self, time_sec: f32) {
+        self.time_sec = time_sec;
+    }
+
+    fn resolve_shader_pipeline(
+        &self,
+        id: UiShaderId,
+        alpha_mode: AlphaMode,
+    ) -> Option<&wgpu::RenderPipeline> {
+        if !id.is_valid() {
+            return None;
+        }
+        let slot = self.custom_shaders.get(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        let entry = slot.entry.as_ref()?;
+        Some(match alpha_mode {
+            AlphaMode::Premultiplied => &entry.pipe_premul,
+            AlphaMode::Opaque => &entry.pipe_straight,
+        })
     }
 
     /// Uploads dirty atlas rows and quad vertex data. Returns the quad count to draw.
@@ -170,52 +307,47 @@ impl UiRenderer {
 
         self.quad_buffer.upload(device, &quads[..count as usize]);
         let ext_views = &ui_layer.draw_list.external_views;
-        if ext_views.is_empty() {
+        let custom_quads = ui_layer.draw_list.custom_quads();
+        if ext_views.is_empty() && custom_quads.is_empty() {
             self.draw_runs.push(DrawRun {
                 start: 0,
                 count,
+                shader_id: None,
                 external_bg: None,
             });
             return count;
         }
 
-        let mut run_start = 0u32;
-        let mut run_slot = quad_tex_slot(&quads[0]);
-        for (i, quad) in quads.iter().enumerate().take(count as usize).skip(1) {
-            let slot = quad_tex_slot(quad);
-            if slot != run_slot {
-                self.append_run(device, run_start, (i as u32) - run_start, run_slot, ext_views);
-                run_start = i as u32;
-                run_slot = slot;
-            }
+        collect_run_spans(&quads[..count as usize], custom_quads, &mut self.planned_runs);
+        for i in 0..self.planned_runs.len() {
+            let run = self.planned_runs[i];
+            self.append_run(device, run, ext_views);
         }
-        self.append_run(device, run_start, count - run_start, run_slot, ext_views);
         count
     }
 
     fn append_run(
         &mut self,
         device: &Device,
-        start: u32,
-        count: u32,
-        slot: u32,
+        run: PlannedRun,
         ext_views: &[wgpu::TextureView],
     ) {
-        let external_bg = if slot > 0 && (slot as usize) <= ext_views.len() {
+        let external_bg = if run.tex_slot > 0 && (run.tex_slot as usize) <= ext_views.len() {
             Some(create_bind_group(
                 &device.device,
                 &self.bgl,
                 &self.uniform_buffer,
                 &self.glyph_tex.view,
-                &ext_views[(slot - 1) as usize],
+                &ext_views[(run.tex_slot - 1) as usize],
                 &self.sampler,
             ))
         } else {
             None
         };
         self.draw_runs.push(DrawRun {
-            start,
-            count,
+            start: run.start,
+            count: run.count,
+            shader_id: run.shader_id,
             external_bg,
         });
     }
@@ -238,7 +370,12 @@ impl UiRenderer {
             0.0
         };
         let uniforms = UiUniforms {
-            viewport: [width_px.max(1) as f32, height_px.max(1) as f32, premul_flag, 0.0],
+            viewport: [
+                width_px.max(1) as f32,
+                height_px.max(1) as f32,
+                premul_flag,
+                self.time_sec,
+            ],
         };
         device
             .queue
@@ -247,21 +384,33 @@ impl UiRenderer {
         let Some(qbuf) = self.quad_buffer.buffer() else {
             return;
         };
-        let pipe = match alpha_mode {
+        let default_pipe = match alpha_mode {
             AlphaMode::Premultiplied => &self.pipe_premul,
             AlphaMode::Opaque => &self.pipe_straight,
         };
-        pass.set_pipeline(pipe);
         let byte_len = (quad_count as u64) * (std::mem::size_of::<UiQuad>() as u64);
         pass.set_vertex_buffer(0, qbuf.slice(0..byte_len));
 
         if self.draw_runs.is_empty() {
+            pass.set_pipeline(default_pipe);
             pass.set_bind_group(0, &self.bg, &[]);
             pass.draw(0..6, 0..quad_count);
             return;
         }
 
+        let mut active_shader: Option<Option<UiShaderId>> = None;
         for run in &self.draw_runs {
+            let pipe = match run.shader_id {
+                None => default_pipe,
+                Some(id) => match self.resolve_shader_pipeline(id, alpha_mode) {
+                    Some(custom_pipe) => custom_pipe,
+                    None => continue,
+                },
+            };
+            if active_shader != Some(run.shader_id) {
+                pass.set_pipeline(pipe);
+                active_shader = Some(run.shader_id);
+            }
             let bg = run.external_bg.as_ref().unwrap_or(&self.bg);
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..6, run.start..run.start + run.count);
@@ -375,6 +524,98 @@ fn quad_tex_slot(quad: &UiQuad) -> u32 {
     } else {
         (raw + 0.5) as u32
     }
+}
+
+fn quad_run_key(
+    quad_index: usize,
+    quad: &UiQuad,
+    custom_quads: &[CustomQuadMeta],
+    custom_cursor: &mut usize,
+) -> (Option<UiShaderId>, u32) {
+    while custom_quads
+        .get(*custom_cursor)
+        .is_some_and(|meta| (meta.quad_index as usize) < quad_index)
+    {
+        *custom_cursor += 1;
+    }
+    if let Some(meta) = custom_quads.get(*custom_cursor)
+        && (meta.quad_index as usize) == quad_index
+    {
+        *custom_cursor += 1;
+        return (Some(meta.shader_id), meta.tex_slot);
+    }
+    (None, quad_tex_slot(quad))
+}
+
+fn collect_run_spans(
+    quads: &[UiQuad],
+    custom_quads: &[CustomQuadMeta],
+    out: &mut Vec<PlannedRun>,
+) {
+    out.clear();
+    if quads.is_empty() {
+        return;
+    }
+
+    let mut custom_cursor = 0usize;
+    let mut run_start = 0u32;
+    let (mut run_shader, mut run_slot) =
+        quad_run_key(0, &quads[0], custom_quads, &mut custom_cursor);
+
+    for (i, quad) in quads.iter().enumerate().skip(1) {
+        let (shader, slot) = quad_run_key(i, quad, custom_quads, &mut custom_cursor);
+        if shader != run_shader || slot != run_slot {
+            out.push(PlannedRun {
+                start: run_start,
+                count: (i as u32) - run_start,
+                shader_id: run_shader,
+                tex_slot: run_slot,
+            });
+            run_start = i as u32;
+            run_shader = shader;
+            run_slot = slot;
+        }
+    }
+
+    out.push(PlannedRun {
+        start: run_start,
+        count: (quads.len() as u32) - run_start,
+        shader_id: run_shader,
+        tex_slot: run_slot,
+    });
+}
+
+fn compose_custom_ui_wgsl(user_source: &str) -> String {
+    assert!(WGSL_UI_CUSTOM_TEMPLATE.contains(USER_SHADER_MARKER));
+    WGSL_UI_CUSTOM_TEMPLATE.replace(USER_SHADER_MARKER, user_source)
+}
+
+fn compile_custom_ui_shader(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    wgsl_source: &str,
+) -> Result<OwnedUiShader, UiShaderError> {
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("mani-ui-custom-shader"),
+        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+    });
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        return Err(UiShaderError::Validation(err.to_string()));
+    }
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipe_straight = create_ui_pipeline_from_module(device, layout, &module, AlphaMode::Opaque);
+    let pipe_premul =
+        create_ui_pipeline_from_module(device, layout, &module, AlphaMode::Premultiplied);
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        return Err(UiShaderError::Validation(err.to_string()));
+    }
+
+    Ok(OwnedUiShader {
+        pipe_straight,
+        pipe_premul,
+    })
 }
 
 fn sync_single_atlas(
@@ -522,16 +763,12 @@ fn create_bind_group(
     })
 }
 
-fn create_ui_pipeline(
+fn create_ui_pipeline_from_module(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
     alpha_mode: AlphaMode,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("mani-ui-quad"),
-        source: wgpu::ShaderSource::Wgsl(WGSL_UI_QUAD.into()),
-    });
-
     let attrs = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x4,
@@ -584,7 +821,7 @@ fn create_ui_pipeline(
         label: Some("mani-ui-pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &shader,
+            module: shader,
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[wgpu::VertexBufferLayout {
@@ -602,7 +839,7 @@ fn create_ui_pipeline(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
-            module: &shader,
+            module: shader,
             entry_point: Some("fs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
@@ -614,4 +851,255 @@ fn create_ui_pipeline(
         multiview: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::draw_list::{RectDesc, ShaderQuadDesc, UiDrawList};
+
+    const VALID_CUSTOM_WGSL: &str = r#"
+fn ui_shader(in: UiShaderInput) -> vec4<f32> {
+    let d = sdRoundedBox(in.local_pos, in.half_size, in.radii);
+    let mask = smoothstep(0.5, -0.5, d);
+    let wave = 0.5 + 0.5 * sin(in.uv.x * in.params.x + in.time);
+    let tint = mix(in.color, in.extra, wave);
+    return vec4<f32>(tint.rgb * in.tex_color.rgb, tint.a * mask);
+}
+"#;
+
+    #[test]
+    fn draw_runs_batch_by_shader_id_and_ignore_user_params_w() {
+        let shader_a = UiShaderId {
+            index: 0,
+            generation: 1,
+        };
+        let shader_b = UiShaderId {
+            index: 1,
+            generation: 1,
+        };
+
+        let mut dl = UiDrawList::new();
+        dl.add_rect(RectDesc {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            ..Default::default()
+        });
+        dl.add_rect(RectDesc {
+            x: 12.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            ..Default::default()
+        });
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 0.0,
+            y: 20.0,
+            w: 30.0,
+            h: 30.0,
+            shader_id: shader_a,
+            params: [1.0, 2.0, 3.0, 42.0],
+            ..Default::default()
+        });
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 40.0,
+            y: 20.0,
+            w: 30.0,
+            h: 30.0,
+            shader_id: shader_a,
+            params: [4.0, 5.0, 6.0, 99.0],
+            ..Default::default()
+        });
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 80.0,
+            y: 20.0,
+            w: 30.0,
+            h: 30.0,
+            shader_id: shader_b,
+            ..Default::default()
+        });
+        dl.add_rect(RectDesc {
+            x: 0.0,
+            y: 60.0,
+            w: 10.0,
+            h: 10.0,
+            ..Default::default()
+        });
+        // Invalid shader ID must be ignored without shifting metadata indices.
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 20.0,
+            y: 60.0,
+            w: 10.0,
+            h: 10.0,
+            shader_id: UiShaderId::default(),
+            ..Default::default()
+        });
+
+        let mut runs = Vec::new();
+        collect_run_spans(dl.slice(), dl.custom_quads(), &mut runs);
+        assert_eq!(
+            runs,
+            vec![
+                PlannedRun {
+                    start: 0,
+                    count: 2,
+                    shader_id: None,
+                    tex_slot: 0,
+                },
+                PlannedRun {
+                    start: 2,
+                    count: 2,
+                    shader_id: Some(shader_a),
+                    tex_slot: 0,
+                },
+                PlannedRun {
+                    start: 4,
+                    count: 1,
+                    shader_id: Some(shader_b),
+                    tex_slot: 0,
+                },
+                PlannedRun {
+                    start: 5,
+                    count: 1,
+                    shader_id: None,
+                    tex_slot: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_shader_registration_validation_and_batching_on_gpu() {
+        let Ok(device) = Device::new() else {
+            return;
+        };
+        let mut renderer = UiRenderer::new(&device);
+
+        assert!(matches!(
+            renderer.register_shader(&device, "   "),
+            Err(UiShaderError::EmptySource)
+        ));
+        assert!(matches!(
+            renderer.register_shader(&device, "fn ui_shader(in: UiShaderInput) -> vec4<f32> { broken }"),
+            Err(UiShaderError::Validation(_))
+        ));
+        assert!(matches!(
+            renderer.register_shader(&device, "fn wrong_name() -> f32 { return 1.0; }"),
+            Err(UiShaderError::Validation(_))
+        ));
+
+        let id_a = renderer
+            .register_shader(&device, VALID_CUSTOM_WGSL)
+            .expect("valid custom UI shader should compile");
+        assert!(id_a.is_valid());
+
+        assert!(renderer.unregister_shader(id_a));
+        assert!(!renderer.unregister_shader(id_a));
+        assert!(renderer.resolve_shader_pipeline(id_a, AlphaMode::Opaque).is_none());
+
+        let id_reloaded = renderer
+            .register_shader(&device, VALID_CUSTOM_WGSL)
+            .expect("reloaded custom UI shader should reuse freed slot");
+        assert_eq!(id_reloaded.index, id_a.index);
+        assert_ne!(id_reloaded.generation, id_a.generation);
+        assert!(renderer.resolve_shader_pipeline(id_a, AlphaMode::Opaque).is_none());
+        assert!(
+            renderer
+                .resolve_shader_pipeline(id_reloaded, AlphaMode::Premultiplied)
+                .is_some()
+        );
+
+        let tex = device.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-ui-ext-tex"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut dl = UiDrawList::new();
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 0.0,
+            y: 0.0,
+            w: 32.0,
+            h: 32.0,
+            shader_id: id_reloaded,
+            params: [6.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 32.0,
+            y: 0.0,
+            w: 32.0,
+            h: 32.0,
+            shader_id: id_reloaded,
+            params: [6.0, 0.0, 0.0, 2.0],
+            ..Default::default()
+        });
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 0.0,
+            y: 32.0,
+            w: 32.0,
+            h: 32.0,
+            shader_id: id_reloaded,
+            texture: Some(tex_view.clone()),
+            ..Default::default()
+        });
+        dl.add_shader_quad(ShaderQuadDesc {
+            x: 32.0,
+            y: 32.0,
+            w: 32.0,
+            h: 32.0,
+            shader_id: id_reloaded,
+            texture: Some(tex_view),
+            ..Default::default()
+        });
+
+        let target = device.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-ui-target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Device::swapchain_format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        renderer.set_time(1.25);
+        let layer = UiLayer {
+            draw_list: &dl,
+            fonts: None,
+            svgs: None,
+        };
+        renderer.render_to_view(
+            &device,
+            &target_view,
+            64,
+            64,
+            layer,
+            [0.0, 0.0, 0.0, 0.0],
+            AlphaMode::Premultiplied,
+        );
+        assert_eq!(renderer.draw_runs.len(), 2);
+        assert_eq!(renderer.draw_runs[0].count, 2);
+        assert!(renderer.draw_runs[0].external_bg.is_none());
+        assert_eq!(renderer.draw_runs[1].count, 2);
+        assert!(renderer.draw_runs[1].external_bg.is_some());
+    }
 }
