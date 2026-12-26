@@ -36,6 +36,8 @@ rapier3d = "0.23"
 raw-window-handle = "0.6"
 resvg = "0.45"
 rmmd = { git = "https://github.com/FlimixST/rmmd.git" }
+rustybuzz = "0.20"
+swash = "0.2"
 thiserror = "2"
 wgpu = "24"
 winit = "0.30"

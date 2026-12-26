@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use cosmic_text::{
-    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
-    Weight, Wrap,
+    Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, Stretch, Style, SwashCache,
+    SwashContent, Weight, Wrap,
 };
 use glam::Vec2;
+use rustybuzz::ttf_parser::Tag as RbTag;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content as SwashImageContent};
+use swash::zeno::{Format as ZenoFormat, Vector as ZenoVector};
 
 use crate::atlas::{Atlas, AtlasRect};
 use crate::error::Error2D;
@@ -14,6 +18,29 @@ const DEFAULT_TEXT_CACHE_MAX: usize = 1024;
 const FONT_WEIGHT_MIN: u16 = 100;
 const FONT_WEIGHT_MAX: u16 = 900;
 const FONT_WEIGHT_DEFAULT: u16 = 400;
+const VARIATION_AXES_MAX: usize = 16;
+
+/// OpenType variation axis setting (for example `wght`, `wdth`, `opsz`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontVariation {
+    pub tag: [u8; 4],
+    pub value: f32,
+}
+
+impl FontVariation {
+    #[inline]
+    pub const fn new(tag: [u8; 4], value: f32) -> Self {
+        Self { tag, value }
+    }
+
+    #[inline]
+    pub const fn weight(weight: f32) -> Self {
+        Self {
+            tag: *b"wght",
+            value: weight,
+        }
+    }
+}
 
 /// Styling parameters for text shaping and layout.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +51,7 @@ pub struct TextStyle {
     pub weight: u16,
     pub italic: bool,
     pub family: Option<String>,
+    pub variations: Vec<FontVariation>,
 }
 
 impl TextStyle {
@@ -49,6 +77,7 @@ impl Default for TextStyle {
             weight: FONT_WEIGHT_DEFAULT,
             italic: false,
             family: None,
+            variations: Vec::new(),
         }
     }
 }
@@ -86,10 +115,17 @@ struct TextCacheKey {
     weight: u16,
     italic: bool,
     family: Option<String>,
+    variations: Vec<([u8; 4], i32)>,
 }
 
 impl TextCacheKey {
     fn from_parts(text: &str, style: &TextStyle) -> Self {
+        let variations = style
+            .variations
+            .iter()
+            .take(VARIATION_AXES_MAX)
+            .map(|v| (v.tag, quantize_signed_tenths(v.value)))
+            .collect();
         Self {
             text: text.to_owned(),
             font_size_tenths: quantize_tenths(style.font_size),
@@ -98,8 +134,18 @@ impl TextCacheKey {
             weight: style.clamped_weight(),
             italic: style.italic,
             family: style.family.clone(),
+            variations,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VarGlyphKey {
+    face_id: cosmic_text::fontdb::ID,
+    font_size_tenths: u32,
+    glyph_id: u16,
+    subpx_bin: u8,
+    variations: Vec<([u8; 4], i32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,13 +158,15 @@ struct CachedGlyph {
     is_color: bool,
 }
 
-/// Single-pipeline `cosmic-text` shaper, rasterizer, and glyph atlas.
+/// Text shaper, rasterizer, and glyph atlas with variable font axis support.
 pub struct FontAtlas {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    var_scale_ctx: ScaleContext,
     atlas: Atlas,
     color_atlas: Atlas,
     glyph_cache: HashMap<CacheKey, CachedGlyph>,
+    var_glyph_cache: HashMap<VarGlyphKey, CachedGlyph>,
     text_cache: HashMap<TextCacheKey, ShapedText>,
     max_text_cache_entries: usize,
 }
@@ -131,6 +179,7 @@ impl fmt::Debug for FontAtlas {
             .field("color_atlas_id", &self.color_atlas.id())
             .field("color_atlas_size", &self.color_atlas.size())
             .field("glyph_count", &self.glyph_cache.len())
+            .field("var_glyph_count", &self.var_glyph_cache.len())
             .field("text_cache_count", &self.text_cache.len())
             .finish()
     }
@@ -144,9 +193,11 @@ impl FontAtlas {
         Ok(Self {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
+            var_scale_ctx: ScaleContext::new(),
             atlas,
             color_atlas,
             glyph_cache: HashMap::new(),
+            var_glyph_cache: HashMap::new(),
             text_cache: HashMap::new(),
             max_text_cache_entries: DEFAULT_TEXT_CACHE_MAX,
         })
@@ -163,18 +214,26 @@ impl FontAtlas {
         Ok(Self {
             font_system,
             swash_cache: SwashCache::new(),
+            var_scale_ctx: ScaleContext::new(),
             atlas,
             color_atlas,
             glyph_cache: HashMap::new(),
+            var_glyph_cache: HashMap::new(),
             text_cache: HashMap::new(),
             max_text_cache_entries: DEFAULT_TEXT_CACHE_MAX,
         })
     }
 
-    /// Loads a TrueType or OpenType font into the underlying database.
-    pub fn load_font_bytes(&mut self, bytes: Vec<u8>) {
-        self.font_system.db_mut().load_font_data(bytes);
+    /// Loads a TrueType or OpenType font into the database and returns its primary family name.
+    pub fn load_font_bytes(&mut self, bytes: Vec<u8>) -> Option<String> {
+        let ids = self
+            .font_system
+            .db_mut()
+            .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
         self.text_cache.clear();
+        let first_id = ids.first().copied()?;
+        let face = self.font_system.db().face(first_id)?;
+        face.families.first().map(|(name, _)| name.clone())
     }
 
     #[inline]
@@ -204,11 +263,15 @@ impl FontAtlas {
         self.atlas.reset();
         self.color_atlas.reset();
         self.glyph_cache.clear();
+        self.var_glyph_cache.clear();
         self.text_cache.clear();
     }
 
     /// Computes layout metrics without rasterizing glyphs into the atlas.
     pub fn measure(&mut self, text: &str, style: &TextStyle) -> TextMetrics {
+        if let Some(metrics) = self.measure_variable(text, style) {
+            return metrics;
+        }
         let buffer = self.layout_buffer(text, style);
         measure_buffer(&buffer, style.line_height)
     }
@@ -274,6 +337,10 @@ impl FontAtlas {
     }
 
     fn shape_uncached(&mut self, text: &str, style: &TextStyle) -> Result<ShapedText, Error2D> {
+        if let Some(shaped) = self.shape_variable(text, style)? {
+            return Ok(shaped);
+        }
+
         let buffer = self.layout_buffer(text, style);
         let metrics = measure_buffer(&buffer, style.line_height);
         let mut glyphs = Vec::new();
@@ -300,6 +367,158 @@ impl FontAtlas {
         }
 
         Ok(ShapedText { glyphs, metrics })
+    }
+
+    fn resolve_variable_face(&self, style: &TextStyle) -> Option<cosmic_text::fontdb::ID> {
+        let families = match style.family.as_deref() {
+            Some(name) => [Family::Name(name)],
+            None => [Family::SansSerif],
+        };
+        let query = cosmic_text::fontdb::Query {
+            families: &families,
+            weight: Weight(style.clamped_weight()),
+            style: if style.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            },
+            stretch: Stretch::Normal,
+        };
+        self.font_system.db().query(&query)
+    }
+
+    fn measure_variable(&self, text: &str, style: &TextStyle) -> Option<TextMetrics> {
+        if style.max_width.is_some() || text.contains('\n') {
+            return None;
+        }
+        let variations = effective_variations(style);
+        if variations.is_empty() {
+            return None;
+        }
+        let face_id = self.resolve_variable_face(style)?;
+        let font_size = style.font_size.max(1.0);
+        let line_height = style.line_height.max(font_size);
+        if text.is_empty() {
+            return Some(TextMetrics {
+                width: 0.0,
+                height: line_height,
+                line_count: 0,
+            });
+        }
+
+        self.font_system
+            .db()
+            .with_face_data(face_id, |data, face_index| {
+                let mut face = rustybuzz::Face::from_slice(data, face_index)?;
+                if !face.is_variable() {
+                    return None;
+                }
+                let rb_vars: Vec<rustybuzz::Variation> = variations
+                    .iter()
+                    .map(|v| rustybuzz::Variation {
+                        tag: RbTag::from_bytes(&v.tag),
+                        value: v.value,
+                    })
+                    .collect();
+                face.set_variations(&rb_vars);
+
+                let mut buf = rustybuzz::UnicodeBuffer::new();
+                buf.push_str(text);
+                let glyph_buf = rustybuzz::shape(&face, &[], buf);
+                if glyph_buf
+                    .glyph_infos()
+                    .iter()
+                    .any(|info| info.glyph_id == 0)
+                {
+                    return None;
+                }
+
+                let upem = face.units_per_em().max(1) as f32;
+                let scale = font_size / upem;
+                let width: f32 = glyph_buf
+                    .glyph_positions()
+                    .iter()
+                    .map(|pos| (pos.x_advance as f32) * scale)
+                    .sum();
+                Some(TextMetrics {
+                    width,
+                    height: line_height,
+                    line_count: 1,
+                })
+            })
+            .flatten()
+    }
+
+    fn shape_variable(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+    ) -> Result<Option<ShapedText>, Error2D> {
+        if style.max_width.is_some() || text.contains('\n') {
+            return Ok(None);
+        }
+        let variations = effective_variations(style);
+        if variations.is_empty() {
+            return Ok(None);
+        }
+        let Some(face_id) = self.resolve_variable_face(style) else {
+            return Ok(None);
+        };
+        let font_size = style.font_size.max(1.0);
+        let line_height = style.line_height.max(font_size);
+        if text.is_empty() {
+            return Ok(Some(ShapedText {
+                glyphs: Vec::new(),
+                metrics: TextMetrics {
+                    width: 0.0,
+                    height: line_height,
+                    line_count: 0,
+                },
+            }));
+        }
+
+        let font_size_tenths = quantize_tenths(font_size);
+        let key_vars: Vec<([u8; 4], i32)> = variations
+            .iter()
+            .map(|v| (v.tag, quantize_signed_tenths(v.value)))
+            .collect();
+        let swash_vars: Vec<(swash::Tag, f32)> = variations
+            .iter()
+            .map(|v| (swash::tag_from_bytes(&v.tag), v.value))
+            .collect();
+
+        let var_scale_ctx = &mut self.var_scale_ctx;
+        let atlas = &mut self.atlas;
+        let color_atlas = &mut self.color_atlas;
+        let var_glyph_cache = &mut self.var_glyph_cache;
+
+        let shaped = self
+            .font_system
+            .db()
+            .with_face_data(face_id, |data, face_index| {
+                shape_variable_with_data(
+                    data,
+                    face_index,
+                    face_id,
+                    text,
+                    font_size,
+                    line_height,
+                    font_size_tenths,
+                    &variations,
+                    &key_vars,
+                    &swash_vars,
+                    var_scale_ctx,
+                    atlas,
+                    color_atlas,
+                    var_glyph_cache,
+                )
+            });
+
+        match shaped {
+            Some(Ok(result)) => Ok(result),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
     }
 
     fn rasterize_glyph(&mut self, cache_key: CacheKey) -> Result<Option<CachedGlyph>, Error2D> {
@@ -359,6 +578,240 @@ impl FontAtlas {
         };
         self.glyph_cache.insert(cache_key, cached);
         Ok(Some(cached))
+    }
+}
+
+fn effective_variations(style: &TextStyle) -> Vec<FontVariation> {
+    let mut out: Vec<FontVariation> = style
+        .variations
+        .iter()
+        .copied()
+        .filter(|v| v.value.is_finite())
+        .take(VARIATION_AXES_MAX)
+        .collect();
+    let weight = style.clamped_weight();
+    if weight != FONT_WEIGHT_DEFAULT && !out.iter().any(|v| v.tag == *b"wght") {
+        out.push(FontVariation::weight(f32::from(weight)));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_variable_with_data(
+    data: &[u8],
+    face_index: u32,
+    face_id: cosmic_text::fontdb::ID,
+    text: &str,
+    font_size: f32,
+    line_height: f32,
+    font_size_tenths: u32,
+    variations: &[FontVariation],
+    key_vars: &[([u8; 4], i32)],
+    swash_vars: &[(swash::Tag, f32)],
+    var_scale_ctx: &mut ScaleContext,
+    atlas: &mut Atlas,
+    color_atlas: &mut Atlas,
+    var_glyph_cache: &mut HashMap<VarGlyphKey, CachedGlyph>,
+) -> Result<Option<ShapedText>, Error2D> {
+    let Some(mut face) = rustybuzz::Face::from_slice(data, face_index) else {
+        return Ok(None);
+    };
+    if !face.is_variable() {
+        return Ok(None);
+    }
+
+    let rb_vars: Vec<rustybuzz::Variation> = variations
+        .iter()
+        .map(|v| rustybuzz::Variation {
+            tag: RbTag::from_bytes(&v.tag),
+            value: v.value,
+        })
+        .collect();
+    face.set_variations(&rb_vars);
+
+    let mut buf = rustybuzz::UnicodeBuffer::new();
+    buf.push_str(text);
+    let glyph_buf = rustybuzz::shape(&face, &[], buf);
+    let infos = glyph_buf.glyph_infos();
+    // Fall back to cosmic-text when any glyph is missing in this face (emoji, CJK).
+    if infos.iter().any(|info| info.glyph_id == 0) {
+        return Ok(None);
+    }
+
+    let upem = face.units_per_em().max(1) as f32;
+    let scale = font_size / upem;
+    let asc = f32::from(face.ascender()) * scale;
+    let desc = f32::from(face.descender()) * scale;
+    let baseline_y = ((line_height - (asc - desc)) * 0.5 + asc).round();
+
+    let positions = glyph_buf.glyph_positions();
+    let mut pen_x = 0.0f32;
+    let mut glyphs = Vec::with_capacity(infos.len());
+
+    for (info, pos) in infos.iter().zip(positions.iter()) {
+        let Ok(glyph_id) = u16::try_from(info.glyph_id) else {
+            return Ok(None);
+        };
+        let exact_x = pen_x + (pos.x_offset as f32) * scale;
+        let ix = exact_x.floor();
+        let subpx_bin = quantize_subpx_bin(exact_x - ix);
+        let cached = rasterize_variable_glyph(
+            data,
+            face_index,
+            face_id,
+            font_size,
+            font_size_tenths,
+            glyph_id,
+            subpx_bin,
+            key_vars,
+            swash_vars,
+            var_scale_ctx,
+            atlas,
+            color_atlas,
+            var_glyph_cache,
+        )?;
+        if let Some(g) = cached
+            && !g.rect.is_empty()
+        {
+            let gx = ix + g.left as f32;
+            let gy = (baseline_y - (pos.y_offset as f32) * scale).round() - g.top as f32;
+            glyphs.push(GlyphPlacement {
+                rect: g.rect,
+                offset: Vec2::new(gx, gy),
+                size: Vec2::new(g.width as f32, g.height as f32),
+                is_color: g.is_color,
+            });
+        }
+        pen_x += (pos.x_advance as f32) * scale;
+    }
+
+    Ok(Some(ShapedText {
+        glyphs,
+        metrics: TextMetrics {
+            width: pen_x,
+            height: line_height,
+            line_count: 1,
+        },
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_variable_glyph(
+    data: &[u8],
+    face_index: u32,
+    face_id: cosmic_text::fontdb::ID,
+    font_size: f32,
+    font_size_tenths: u32,
+    glyph_id: u16,
+    subpx_bin: u8,
+    key_vars: &[([u8; 4], i32)],
+    swash_vars: &[(swash::Tag, f32)],
+    var_scale_ctx: &mut ScaleContext,
+    atlas: &mut Atlas,
+    color_atlas: &mut Atlas,
+    var_glyph_cache: &mut HashMap<VarGlyphKey, CachedGlyph>,
+) -> Result<Option<CachedGlyph>, Error2D> {
+    let key = VarGlyphKey {
+        face_id,
+        font_size_tenths,
+        glyph_id,
+        subpx_bin,
+        variations: key_vars.to_vec(),
+    };
+    if let Some(&cached) = var_glyph_cache.get(&key) {
+        return Ok(Some(cached));
+    }
+
+    let Some(font_ref) = swash::FontRef::from_index(data, face_index as usize) else {
+        return Ok(None);
+    };
+    let mut scaler = var_scale_ctx
+        .builder(font_ref)
+        .size(font_size)
+        .hint(true)
+        .variations(swash_vars.iter().copied())
+        .build();
+    let Some(image) = Render::new(&[
+        Source::ColorOutline(0),
+        Source::ColorBitmap(StrikeWith::BestFit),
+        Source::Outline,
+    ])
+    .format(ZenoFormat::Alpha)
+    .offset(ZenoVector::new(f32::from(subpx_bin) * 0.25, 0.0))
+    .render(&mut scaler, glyph_id) else {
+        return Ok(None);
+    };
+
+    let width = image.placement.width;
+    let height = image.placement.height;
+    if width == 0 || height == 0 {
+        let empty = CachedGlyph {
+            rect: AtlasRect::default(),
+            left: image.placement.left,
+            top: image.placement.top,
+            width: 0,
+            height: 0,
+            is_color: false,
+        };
+        var_glyph_cache.insert(key, empty);
+        return Ok(Some(empty));
+    }
+
+    let (rect, is_color) = match image.content {
+        SwashImageContent::Mask => (atlas.insert_alpha(width, height, &image.data)?, false),
+        SwashImageContent::Color => (color_atlas.insert_rgba(width, height, &image.data)?, true),
+        SwashImageContent::SubpixelMask => {
+            let alpha: Vec<u8> = image
+                .data
+                .chunks_exact(3)
+                .map(|rgb| {
+                    let sum = u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2]);
+                    u8::try_from(sum / 3).unwrap_or(255)
+                })
+                .collect();
+            (atlas.insert_alpha(width, height, &alpha)?, false)
+        }
+    };
+
+    let cached = CachedGlyph {
+        rect,
+        left: image.placement.left,
+        top: image.placement.top,
+        width,
+        height,
+        is_color,
+    };
+    var_glyph_cache.insert(key, cached);
+    Ok(Some(cached))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "fraction is clamped to [0, 3]"
+)]
+fn quantize_subpx_bin(frac: f32) -> u8 {
+    if !frac.is_finite() {
+        return 0;
+    }
+    (frac * 4.0).floor().clamp(0.0, 3.0) as u8
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "value is checked finite and clamped to [i32::MIN, i32::MAX]"
+)]
+fn quantize_signed_tenths(value: f32) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let scaled = (value * 10.0).round();
+    if scaled >= i32::MAX as f32 {
+        i32::MAX
+    } else if scaled <= i32::MIN as f32 {
+        i32::MIN
+    } else {
+        scaled as i32
     }
 }
 
@@ -501,5 +954,38 @@ mod tests {
         assert!(fonts.atlas().is_dirty());
         assert!(fonts.color_atlas().is_dirty());
         assert!(fonts.color_atlas().pixels().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn variable_axes_synthesize_weight_and_partition_cache_keys() {
+        let regular = TextStyle::default();
+        assert!(effective_variations(&regular).is_empty());
+
+        let bold = TextStyle {
+            weight: 700,
+            ..TextStyle::default()
+        };
+        assert_eq!(
+            effective_variations(&bold),
+            vec![FontVariation::weight(700.0)]
+        );
+
+        let explicit = TextStyle {
+            weight: 700,
+            variations: vec![
+                FontVariation::weight(650.0),
+                FontVariation::new(*b"opsz", 18.0),
+            ],
+            ..TextStyle::default()
+        };
+        let eff = effective_variations(&explicit);
+        assert_eq!(eff.len(), 2);
+        assert_eq!(eff[0], FontVariation::weight(650.0));
+        assert_eq!(eff[1], FontVariation::new(*b"opsz", 18.0));
+
+        assert_ne!(
+            TextCacheKey::from_parts("Hello", &bold),
+            TextCacheKey::from_parts("Hello", &explicit)
+        );
     }
 }

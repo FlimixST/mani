@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
@@ -9,6 +10,23 @@ use mani_shader::ShaderId;
 use crate::atlas::AtlasRect;
 use crate::error::Error2D;
 use crate::font::ShapedText;
+
+static NEXT_DRAW_LIST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic identifier distinguishing separate [`UiDrawList`] instances in [`crate::UiRenderer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DrawListId(u64);
+
+impl DrawListId {
+    pub fn next() -> Self {
+        Self(NEXT_DRAW_LIST_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// Axis-aligned clip rectangle in screen-space pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,6 +176,7 @@ pub enum UiDrawCommand {
 /// re-rendering when the UI has not changed.
 #[derive(Debug)]
 pub struct UiDrawList {
+    id: DrawListId,
     quads: Vec<UiQuad>,
     commands: Vec<UiDrawCommand>,
     custom_uniforms: Vec<u8>,
@@ -174,12 +193,18 @@ impl Default for UiDrawList {
 impl UiDrawList {
     pub fn new() -> Self {
         Self {
+            id: DrawListId::next(),
             quads: Vec::new(),
             commands: Vec::new(),
             custom_uniforms: Vec::new(),
             clip_stack: Vec::new(),
             tracker: DirtyTracker::new_dirty(),
         }
+    }
+
+    #[inline]
+    pub const fn id(&self) -> DrawListId {
+        self.id
     }
 
     /// Starts a new recording pass, clearing previous geometry and advancing [`Version`].
@@ -511,12 +536,14 @@ impl UiDrawList {
         if clip.is_empty() || shaped.glyphs.is_empty() {
             return;
         }
+        // Snap run origin to integer pixels so glyphs align with the rasterized grid.
+        let snapped_origin = origin.round();
         for glyph in &shaped.glyphs {
             if glyph.is_color {
                 self.push_color_glyph_quad(
                     glyph.rect,
                     color_atlas_size,
-                    origin + glyph.offset,
+                    snapped_origin + glyph.offset,
                     glyph.size,
                     color.a,
                 );
@@ -524,7 +551,7 @@ impl UiDrawList {
                 self.push_atlas_quad(
                     glyph.rect,
                     mask_atlas_size,
-                    origin + glyph.offset,
+                    snapped_origin + glyph.offset,
                     glyph.size,
                     color,
                     true,

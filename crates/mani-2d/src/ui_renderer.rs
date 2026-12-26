@@ -12,7 +12,7 @@ use mani_gpu::{
 use mani_shader::{ShaderId, ShaderRegistry};
 
 use crate::atlas::{Atlas, AtlasId};
-use crate::draw_list::{ClipRect, UiDrawCommand, UiDrawList, UiQuad};
+use crate::draw_list::{ClipRect, DrawListId, UiDrawCommand, UiDrawList, UiQuad};
 use crate::error::Error2D;
 use crate::font::FontAtlas;
 
@@ -25,7 +25,7 @@ pub const WGSL_UI_QUAD: &str = r#"
 struct UiViewUniform {
     viewport: vec2<f32>,
     premultiply_output: u32,
-    _pad: u32,
+    is_srgb_target: u32,
 };
 
 struct UiQuad {
@@ -113,8 +113,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let half_size = q.size * 0.5;
     let centered = in.local_px - half_size;
     let dist = rounded_box_sdf(centered, half_size, q.corner_radii);
-    let aa = max(fwidth(dist), 0.5);
-    let shape_alpha = 1.0 - smoothstep(-aa, aa, dist);
+    let shape_alpha = smoothstep(0.5, -0.5, dist);
 
     var out_color = q.color;
     if (q.kind == 1u) {
@@ -129,7 +128,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         out_color.a *= shape_alpha;
     } else if (q.kind == 3u) {
         let mask = textureSample(tex, tex_sampler, in.uv).a;
-        out_color = vec4<f32>(q.color.rgb, q.color.a * mask);
+        var alpha = mask * q.color.a;
+        if (view.is_srgb_target == 0u) {
+            let fg_luma = dot(q.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let gamma_exp = mix(1.15, 0.58, fg_luma);
+            alpha = pow(max(mask, 0.0), gamma_exp) * q.color.a;
+        }
+        out_color = vec4<f32>(q.color.rgb, alpha);
     } else if (q.kind == 4u) {
         let blur = max(q.shadow_blur, 1.0);
         let inset = half_size - vec2<f32>(blur * 2.0);
@@ -141,10 +146,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         out_color = vec4<f32>(glyph.rgb, glyph.a * q.color.a);
     } else {
         if ((q.flags & 1u) != 0u && q.border_width > 0.0) {
-            let inner = smoothstep(-q.border_width - aa, -q.border_width + aa, dist);
-            out_color = mix(q.color, q.border_color, inner);
+            let inner_alpha = smoothstep(0.5, -0.5, dist + q.border_width);
+            let fill_pre = vec4<f32>(q.color.rgb * q.color.a, q.color.a);
+            let border_pre = vec4<f32>(q.border_color.rgb * q.border_color.a, q.border_color.a);
+            let blended = mix(border_pre, fill_pre, inner_alpha);
+            let final_a = blended.a * shape_alpha;
+            let rgb = select(vec3<f32>(0.0), blended.rgb / max(blended.a, 1e-4), blended.a > 1e-4);
+            out_color = vec4<f32>(rgb, final_a);
+        } else {
+            out_color.a *= shape_alpha;
         }
-        out_color.a *= shape_alpha;
     }
 
     if (out_color.a <= 0.0001) {
@@ -162,7 +173,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 struct UiViewUniform {
     viewport: [f32; 2],
     premultiply_output: u32,
-    _pad: u32,
+    is_srgb_target: u32,
 }
 
 const _: () = assert!(size_of::<UiViewUniform>() == 16);
@@ -297,6 +308,7 @@ enum PreparedUiCommand {
 pub struct PreparedUiPass {
     pipeline: Arc<wgpu::RenderPipeline>,
     view_uniform_offset: u32,
+    viewport_px: [u32; 2],
     commands: Vec<PreparedUiCommand>,
 }
 
@@ -318,7 +330,7 @@ pub struct UiRenderer {
     quad_buffer: DynamicBuffer<UiQuad>,
     quad_bind_group: wgpu::BindGroup,
     quad_buffer_capacity: usize,
-    last_draw_list_version: Option<Version>,
+    last_draw_list: Option<(DrawListId, Version)>,
     atlas: SyncedAtlas,
     color_atlas: SyncedAtlas,
     texture_bind_groups: HashMap<TextureId, CachedTextureBg>,
@@ -447,7 +459,7 @@ impl UiRenderer {
             quad_buffer,
             quad_bind_group,
             quad_buffer_capacity,
-            last_draw_list_version: None,
+            last_draw_list: None,
             atlas,
             color_atlas,
             texture_bind_groups: HashMap::new(),
@@ -511,7 +523,8 @@ impl UiRenderer {
         blend: BlendMode,
         textures: &HashMap<TextureId, &GpuTexture>,
     ) -> Result<PreparedUiPass, Error2D> {
-        if self.last_draw_list_version != Some(draw_list.version()) {
+        let draw_list_key = (draw_list.id(), draw_list.version());
+        if self.last_draw_list != Some(draw_list_key) {
             let _ = self.quad_buffer.upload(ctx, draw_list.quads())?;
             if self.quad_buffer.capacity() != self.quad_buffer_capacity {
                 self.quad_buffer_capacity = self.quad_buffer.capacity();
@@ -521,14 +534,15 @@ impl UiRenderer {
                     self.quad_buffer.buffer(),
                 );
             }
-            self.last_draw_list_version = Some(draw_list.version());
+            self.last_draw_list = Some(draw_list_key);
         }
 
         let premultiply_output = u32::from(blend == BlendMode::AlphaPremultiplied);
+        let is_srgb_target = u32::from(target_format.is_srgb());
         let view_uniform = UiViewUniform {
             viewport: viewport.to_array(),
             premultiply_output,
-            _pad: 0,
+            is_srgb_target,
         };
         let view_uniform_offset = self.uniform_ring.push(&view_uniform)?;
 
@@ -595,18 +609,34 @@ impl UiRenderer {
             );
         }
 
+        let viewport_px = [
+            f32_to_u32_clamped(viewport.x.ceil()).max(1),
+            f32_to_u32_clamped(viewport.y.ceil()).max(1),
+        ];
+
         Ok(PreparedUiPass {
             pipeline,
             view_uniform_offset,
+            viewport_px,
             commands: prepared_commands,
         })
     }
 
     /// Encodes all prepared UI draw commands into `pass`.
     pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, prepared: &'a PreparedUiPass) {
+        let mut scissor_narrowed = false;
         for cmd in &prepared.commands {
             match cmd {
                 PreparedUiCommand::AtlasQuads { range } => {
+                    if scissor_narrowed {
+                        pass.set_scissor_rect(
+                            0,
+                            0,
+                            prepared.viewport_px[0],
+                            prepared.viewport_px[1],
+                        );
+                        scissor_narrowed = false;
+                    }
                     pass.set_pipeline(&prepared.pipeline);
                     pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
                     pass.set_bind_group(1, &self.quad_bind_group, &[]);
@@ -618,6 +648,15 @@ impl UiRenderer {
                     let Some(entry) = self.texture_bind_groups.get(texture_id) else {
                         continue;
                     };
+                    if scissor_narrowed {
+                        pass.set_scissor_rect(
+                            0,
+                            0,
+                            prepared.viewport_px[0],
+                            prepared.viewport_px[1],
+                        );
+                        scissor_narrowed = false;
+                    }
                     pass.set_pipeline(&prepared.pipeline);
                     pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
                     pass.set_bind_group(1, &self.quad_bind_group, &[]);
@@ -632,6 +671,7 @@ impl UiRenderer {
                 } => {
                     pass.set_pipeline(pipeline);
                     pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                    scissor_narrowed = true;
                     pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
                     pass.set_bind_group(1, &self.custom_uniform_bind_group, &[*uniform_offset]);
                     pass.draw(0..6, 0..1);
@@ -838,7 +878,7 @@ fn create_atlas_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
@@ -921,7 +961,151 @@ fn f32_to_u32_clamped(value: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use mani_core::LinearColor;
+    use mani_gpu::GpuConfig;
+
     use super::*;
+
+    const MINIMAL_CUSTOM_SHADER: &str = r#"
+struct UiViewUniform {
+    viewport: vec2<f32>,
+    premultiply_output: u32,
+    is_srgb_target: u32,
+};
+struct CustomUniform {
+    color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> view: UiViewUniform;
+@group(1) @binding(0) var<uniform> custom: CustomUniform;
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pos = vec2<f32>(-1.0, -1.0);
+    switch vid {
+        case 0u: { pos = vec2<f32>(-1.0, 1.0); }
+        case 1u: { pos = vec2<f32>(1.0, 1.0); }
+        case 2u: { pos = vec2<f32>(1.0, -1.0); }
+        case 3u: { pos = vec2<f32>(-1.0, 1.0); }
+        case 4u: { pos = vec2<f32>(1.0, -1.0); }
+        default: { pos = vec2<f32>(-1.0, -1.0); }
+    }
+    return vec4<f32>(pos, 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return custom.color;
+}
+"#;
+
+    fn render_and_readback_rgba(
+        ctx: &GpuContext,
+        shaders: &ShaderRegistry,
+        renderer: &mut UiRenderer,
+        draw_list: &UiDrawList,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui_test_rt"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.begin_frame();
+        let textures = HashMap::new();
+        let prepared = renderer
+            .prepare(
+                ctx,
+                shaders,
+                draw_list,
+                Vec2::new(width as f32, height as f32),
+                format,
+                BlendMode::AlphaStraight,
+                &textures,
+            )
+            .unwrap();
+
+        let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui_test_readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ui_test_enc"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui_test_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            renderer.render(&mut pass, &prepared);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        ctx.device().poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range();
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height as usize {
+            let src =
+                &mapped[y * padded_row as usize..y * padded_row as usize + width as usize * 4];
+            let dst = &mut out[y * width as usize * 4..(y + 1) * width as usize * 4];
+            dst.copy_from_slice(src);
+        }
+        drop(mapped);
+        staging.unmap();
+        out
+    }
 
     #[test]
     fn ui_quad_wgsl_validates_via_shader_registry() {
@@ -929,5 +1113,67 @@ mod tests {
         let id = shaders.register_source("ui_quad_test", WGSL_UI_QUAD);
         let compiled = shaders.compile(id, &[]).unwrap();
         assert_eq!(compiled.reflection.entry_points.len(), 2);
+    }
+
+    #[test]
+    fn distinct_draw_lists_with_same_version_do_not_collide_on_gpu() {
+        let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
+            return;
+        };
+        let mut shaders = ShaderRegistry::new();
+        let mut renderer = UiRenderer::new(&ctx, &mut shaders).unwrap();
+
+        let mut list_red = UiDrawList::new();
+        list_red.push_rect(
+            Vec2::ZERO,
+            Vec2::splat(16.0),
+            LinearColor::new(1.0, 0.0, 0.0, 1.0),
+        );
+
+        let mut list_green = UiDrawList::new();
+        list_green.push_rect(
+            Vec2::ZERO,
+            Vec2::splat(16.0),
+            LinearColor::new(0.0, 1.0, 0.0, 1.0),
+        );
+        assert_eq!(list_red.version(), list_green.version());
+        assert_ne!(list_red.id(), list_green.id());
+
+        let px_red = render_and_readback_rgba(&ctx, &shaders, &mut renderer, &list_red, 16, 16);
+        let px_green = render_and_readback_rgba(&ctx, &shaders, &mut renderer, &list_green, 16, 16);
+
+        let center = (8 * 16 + 8) * 4;
+        assert!(px_red[center] > 200 && px_red[center + 1] < 30);
+        assert!(px_green[center + 1] > 200 && px_green[center] < 30);
+    }
+
+    #[test]
+    fn custom_shader_resets_scissor_for_following_quads() {
+        let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
+            return;
+        };
+        let mut shaders = ShaderRegistry::new();
+        let custom_id = shaders.register_source("ui_custom_scissor_test", MINIMAL_CUSTOM_SHADER);
+        let mut renderer = UiRenderer::new(&ctx, &mut shaders).unwrap();
+
+        let mut list = UiDrawList::new();
+        let blue = [0.0f32, 0.0, 1.0, 1.0];
+        list.push_custom_shader(
+            custom_id,
+            Vec2::ZERO,
+            Vec2::splat(8.0),
+            bytemuck::bytes_of(&blue),
+        );
+        list.push_rect(
+            Vec2::new(16.0, 16.0),
+            Vec2::splat(16.0),
+            LinearColor::new(1.0, 0.0, 0.0, 1.0),
+        );
+
+        let px = render_and_readback_rgba(&ctx, &shaders, &mut renderer, &list, 32, 32);
+        let top_left = (4 * 32 + 4) * 4;
+        let bottom_right = (24 * 32 + 24) * 4;
+        assert!(px[top_left + 2] > 200);
+        assert!(px[bottom_right] > 200 && px[bottom_right + 3] > 200);
     }
 }
