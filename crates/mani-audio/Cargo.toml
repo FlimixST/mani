@@ -1,0 +1,16 @@
+[package]
+name = "mani-audio"
+description = "2D/3D audio engine and playback clock built on kira"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+kira.workspace = true
+mani-core.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "mani-app"
+description = "Optional lightweight winit application runner for mani"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+log.workspace = true
+mani-core.workspace = true
+mani-gpu.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+winit.workspace = true

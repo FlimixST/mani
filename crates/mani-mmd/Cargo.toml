@@ -1,0 +1,22 @@
+[package]
+name = "mani-mmd"
+description = "Optional MMD (PMX/VMD/VPD) loader, SDEF, toon shader, and physics bridge for mani"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+mani-anim.workspace = true
+mani-core.workspace = true
+mani-gpu.workspace = true
+mani-physics.workspace = true
+mani-shader.workspace = true
+rmmd.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

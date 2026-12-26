@@ -1,11 +1,28 @@
-[package]
-name = "mani"
-version = "0.2.0"
-edition = "2024"
-license = "MIT"
-description = "WebGPU 3D/2D rendering, UI, animation, physics, and audio engine library"
+[workspace]
+resolver = "3"
+members = [
+    "crates/mani-core",
+    "crates/mani-gpu",
+    "crates/mani-shader",
+    "crates/mani-scene",
+    "crates/mani-2d",
+    "crates/mani-render",
+    "crates/mani-anim",
+    "crates/mani-physics",
+    "crates/mani-audio",
+    "crates/mani-mmd",
+    "crates/mani-app",
+    "crates/mani",
+]
 
-[dependencies]
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.14"
 glam = { version = "0.30", features = ["bytemuck"] }
@@ -13,15 +30,40 @@ gltf = { version = "1", features = ["KHR_materials_unlit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga", "hdr"] }
 kira = "0.10"
 log = "0.4"
+naga = { version = "24", features = ["wgsl-in"] }
 pollster = "0.4"
 rapier3d = "0.23"
 raw-window-handle = "0.6"
 resvg = "0.45"
 rmmd = { git = "https://github.com/FlimixST/rmmd.git" }
-rustybuzz = "0.20"
-swash = "0.2"
 thiserror = "2"
 wgpu = "24"
+winit = "0.30"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-ash = "0.38"
+mani-core = { path = "crates/mani-core" }
+mani-gpu = { path = "crates/mani-gpu" }
+mani-shader = { path = "crates/mani-shader" }
+mani-scene = { path = "crates/mani-scene" }
+mani-2d = { path = "crates/mani-2d" }
+mani-render = { path = "crates/mani-render" }
+mani-anim = { path = "crates/mani-anim" }
+mani-physics = { path = "crates/mani-physics" }
+mani-audio = { path = "crates/mani-audio" }
+mani-mmd = { path = "crates/mani-mmd" }
+mani-app = { path = "crates/mani-app" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+todo = "warn"

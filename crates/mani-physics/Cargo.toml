@@ -1,0 +1,16 @@
+[package]
+name = "mani-physics"
+description = "Ergonomic Rapier3D physics wrapper with glam types, generational handles, joints, and events"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+mani-core.workspace = true
+rapier3d.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "mani-render"
+description = "Modular 3D renderer with RenderPass pipeline, PBR/custom materials, CSM, clustered lights, IBL, and post-processing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+mani-core.workspace = true
+mani-gpu.workspace = true
+mani-shader.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

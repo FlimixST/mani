@@ -1,0 +1,35 @@
+[package]
+name = "mani"
+description = "Embeddable WebGPU rendering and game engine library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["scene", "render2d", "render3d", "anim", "physics", "audio"]
+scene = ["dep:mani-scene"]
+render2d = ["dep:mani-2d"]
+render3d = ["dep:mani-render"]
+anim = ["dep:mani-anim"]
+physics = ["dep:mani-physics"]
+audio = ["dep:mani-audio"]
+mmd = ["dep:mani-mmd", "anim", "physics"]
+app = ["dep:mani-app"]
+vulkan-dmabuf = ["mani-gpu/vulkan-dmabuf"]
+
+[dependencies]
+mani-core.workspace = true
+mani-gpu.workspace = true
+mani-shader.workspace = true
+mani-scene = { workspace = true, optional = true }
+mani-2d = { workspace = true, optional = true }
+mani-render = { workspace = true, optional = true }
+mani-anim = { workspace = true, optional = true }
+mani-physics = { workspace = true, optional = true }
+mani-audio = { workspace = true, optional = true }
+mani-mmd = { workspace = true, optional = true }
+mani-app = { workspace = true, optional = true }

@@ -1,0 +1,18 @@
+[package]
+name = "mani-shader"
+description = "Modular WGSL registry, naga reflection, typed and dynamic materials"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+mani-core.workspace = true
+mani-gpu.workspace = true
+naga.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

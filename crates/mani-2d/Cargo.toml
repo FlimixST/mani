@@ -1,0 +1,21 @@
+[package]
+name = "mani-2d"
+description = "Retained dirty-tracked UI, font/SVG atlases, sprite batching, and 2D blur/filter passes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+cosmic-text.workspace = true
+glam.workspace = true
+mani-core.workspace = true
+mani-gpu.workspace = true
+mani-shader.workspace = true
+resvg.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

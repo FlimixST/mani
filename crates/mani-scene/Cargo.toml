@@ -1,0 +1,16 @@
+[package]
+name = "mani-scene"
+description = "Lightweight scene graph, typed components, cameras, lights, and GPU particles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+mani-core.workspace = true
+thiserror.workspace = true
