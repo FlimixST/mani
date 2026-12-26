@@ -263,6 +263,11 @@ where
         self.index_by_key.contains_key(key)
     }
 
+    /// Iterates over all cached GPU textures without modifying LRU order.
+    pub fn textures(&self) -> impl Iterator<Item = &GpuTexture> {
+        self.nodes.iter().flatten().map(|node| &node.entry.texture)
+    }
+
     fn alloc_node(&mut self, node: LruNode<K>) -> usize {
         if let Some(slot) = self.free_slots.pop() {
             if let Some(cell) = self.nodes.get_mut(slot) {
