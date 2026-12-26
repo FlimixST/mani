@@ -4,6 +4,7 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::core::asset::{AlphaMode, AssetData, Material, ShadingModel};
 use crate::core::surface::AlphaMode as SurfaceAlphaMode;
+use crate::gpu::blur::{BlurPassParams, KawaseBlur, KawaseMode};
 use crate::gpu::buffer::DynamicBuffer;
 use crate::gpu::device::{Device, GpuError, RenderTarget, SurfaceTarget};
 use crate::gpu::shader::ComposeError;
@@ -14,16 +15,14 @@ use crate::render3d::pipelines::{
     create_custom_post_pipeline,
 };
 use crate::render3d::uniforms::{
-    BlurUniforms, CLUSTER_COUNT, CLUSTER_X, CLUSTER_Y, CLUSTER_Z, ClusterCullUniforms,
-    ClusterRange, FrameUniforms, GpuLight, MAX_LIGHTS_PER_CLUSTER, PostUniforms,
-    SHADOW_CASCADE_COUNT, SHADOW_MAP_SIZE, ShadowCascadeUniforms, pack_light,
+    CLUSTER_COUNT, CLUSTER_X, CLUSTER_Y, CLUSTER_Z, ClusterCullUniforms, ClusterRange,
+    FrameUniforms, GpuLight, MAX_LIGHTS_PER_CLUSTER, PostUniforms, SHADOW_CASCADE_COUNT,
+    SHADOW_MAP_SIZE, ShadowCascadeUniforms, pack_light,
 };
 use crate::scene::camera::Projection;
 use crate::scene::frustum::Frustum;
 use crate::scene::particles::{GpuParticle, ParticlePool};
 use crate::scene::world::{MAX_SCENE_LIGHTS, ModelId, SkySettings, World};
-
-const BLUR_PASS_SLOTS: usize = 6;
 
 struct OwnedCustomShader {
     wgsl_source: String,
@@ -133,11 +132,11 @@ pub struct Renderer {
     bloom_half: BlurTarget,
     bloom_quarter: BlurTarget,
     blur_generation: u64,
+    kawase_blur: KawaseBlur,
 
     frame_uniform_buf: wgpu::Buffer,
     shadow_uniform_bufs: [wgpu::Buffer; SHADOW_CASCADE_COUNT as usize],
     light_cull_uniform_buf: wgpu::Buffer,
-    blur_uniform_bufs: [wgpu::Buffer; BLUR_PASS_SLOTS],
     post_uniform_buf: wgpu::Buffer,
 
     lights_buffer: wgpu::Buffer,
@@ -146,7 +145,6 @@ pub struct Renderer {
 
     _frame_bgl: wgpu::BindGroupLayout,
     _shadow_frame_bgl: wgpu::BindGroupLayout,
-    blur_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
     material_bgl: wgpu::BindGroupLayout,
     skin_bgl: wgpu::BindGroupLayout,
@@ -244,6 +242,7 @@ impl Renderer {
 
         let models = ModelStore::new(device);
         let ibl = IblBaker::new(device);
+        let kawase_blur = KawaseBlur::new(device);
 
         let make_uniform = |label: &str, size: usize| {
             dev.create_buffer(&wgpu::BufferDescriptor {
@@ -256,12 +255,13 @@ impl Renderer {
         let frame_uniform_buf = make_uniform("mani-frame-u", std::mem::size_of::<FrameUniforms>());
         let shadow_uniform_bufs: [wgpu::Buffer; SHADOW_CASCADE_COUNT as usize] =
             std::array::from_fn(|_| {
-                make_uniform("mani-shadow-u", std::mem::size_of::<ShadowCascadeUniforms>())
+                make_uniform(
+                    "mani-shadow-u",
+                    std::mem::size_of::<ShadowCascadeUniforms>(),
+                )
             });
         let light_cull_uniform_buf =
             make_uniform("mani-lc-u", std::mem::size_of::<ClusterCullUniforms>());
-        let blur_uniform_bufs: [wgpu::Buffer; BLUR_PASS_SLOTS] =
-            std::array::from_fn(|_| make_uniform("mani-blur-u", std::mem::size_of::<BlurUniforms>()));
         let post_uniform_buf = make_uniform("mani-post-u", std::mem::size_of::<PostUniforms>());
 
         let lights_buffer = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -285,7 +285,6 @@ impl Renderer {
 
         let frame_bgl = create_frame_bgl(dev);
         let shadow_frame_bgl = create_shadow_frame_bgl(dev);
-        let blur_bgl = create_blur_bgl(dev);
         let post_bgl = create_post_bgl(dev, msaa_samples > 1);
         let material_bgl = create_material_bgl(dev);
         let skin_bgl = create_skin_bgl(dev);
@@ -310,11 +309,6 @@ impl Renderer {
             frame_only: dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("mani-frame-only-layout"),
                 bind_group_layouts: &[&frame_bgl],
-                push_constant_ranges: &[],
-            }),
-            blur: dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mani-blur-layout"),
-                bind_group_layouts: &[&blur_bgl],
                 push_constant_ranges: &[],
             }),
             post: dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -465,17 +459,16 @@ impl Renderer {
             bloom_half,
             bloom_quarter,
             blur_generation: render_target.generation,
+            kawase_blur,
             frame_uniform_buf,
             shadow_uniform_bufs,
             light_cull_uniform_buf,
-            blur_uniform_bufs,
             post_uniform_buf,
             lights_buffer,
             _cluster_ranges_buffer: cluster_ranges_buffer,
             _cluster_indices_buffer: cluster_indices_buffer,
             _frame_bgl: frame_bgl,
             _shadow_frame_bgl: shadow_frame_bgl,
-            blur_bgl,
             post_bgl,
             material_bgl,
             skin_bgl,
@@ -502,8 +495,13 @@ impl Renderer {
     }
 
     pub fn upload_model(&mut self, device: &Device, data: &AssetData) -> ModelId {
-        self.models
-            .upload(device, &self.sampler, &self.skin_bgl, &self.material_bgl, data)
+        self.models.upload(
+            device,
+            &self.sampler,
+            &self.skin_bgl,
+            &self.material_bgl,
+            data,
+        )
     }
 
     pub fn unload_model(&mut self, id: ModelId) -> bool {
@@ -603,7 +601,8 @@ impl Renderer {
         let Some(Some(owned)) = self.ibl_envs.get_mut(id as usize) else {
             return false;
         };
-        self.ibl.bake_procedural_sky_into(device, sky, &mut owned.env);
+        self.ibl
+            .bake_procedural_sky_into(device, sky, &mut owned.env);
         true
     }
 
@@ -616,7 +615,8 @@ impl Renderer {
         let Some(Some(owned)) = self.ibl_envs.get_mut(id as usize) else {
             return Ok(());
         };
-        self.ibl.load_equirect_hdr_into(device, path, &mut owned.env)
+        self.ibl
+            .load_equirect_hdr_into(device, path, &mut owned.env)
     }
 
     pub fn set_active_ibl(&mut self, id: Option<u32>) {
@@ -725,7 +725,6 @@ impl Renderer {
             shadow_opaque: self.layouts.shadow_opaque.clone(),
             shadow_mask: self.layouts.shadow_mask.clone(),
             frame_only: self.layouts.frame_only.clone(),
-            blur: self.layouts.blur.clone(),
             post: post_layout,
             skin: self.layouts.skin.clone(),
             light_cull: self.layouts.light_cull.clone(),
@@ -741,12 +740,8 @@ impl Renderer {
                     blend_kind: cs.blend_kind,
                     depth_write: cs.depth_write,
                 };
-                let pipeline = create_custom_mesh_pipeline(
-                    dev,
-                    &new_layouts.mesh,
-                    &opts,
-                    u32::from(samples),
-                )?;
+                let pipeline =
+                    create_custom_mesh_pipeline(dev, &new_layouts.mesh, &opts, u32::from(samples))?;
                 rebuilt_custom.push(Some(OwnedCustomShader {
                     wgsl_source: cs.wgsl_source.clone(),
                     cull_mode: cs.cull_mode,
@@ -891,7 +886,14 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("mani-offscreen-encoder"),
             });
-        self.encode_scene_passes(device, render_target, &mut encoder, world, particles, alpha_mode);
+        self.encode_scene_passes(
+            device,
+            render_target,
+            &mut encoder,
+            world,
+            particles,
+            alpha_mode,
+        );
         device.queue.submit(std::iter::once(encoder.finish()));
     }
 
@@ -963,7 +965,14 @@ impl Renderer {
         alpha_mode: SurfaceAlphaMode,
     ) {
         self.sync_render_target_bindings(device, render_target);
-        self.encode_post_pass(device, render_target, encoder, output_view, world, alpha_mode);
+        self.encode_post_pass(
+            device,
+            render_target,
+            encoder,
+            output_view,
+            world,
+            alpha_mode,
+        );
     }
 
     /// Encodes the full 3D frame and post-processing into a caller-owned command encoder.
@@ -979,7 +988,14 @@ impl Renderer {
         alpha_mode: SurfaceAlphaMode,
     ) {
         self.encode_scene_passes(device, render_target, encoder, world, particles, alpha_mode);
-        self.encode_post_pass(device, render_target, encoder, output_view, world, alpha_mode);
+        self.encode_post_pass(
+            device,
+            render_target,
+            encoder,
+            output_view,
+            world,
+            alpha_mode,
+        );
     }
 
     fn encode_scene_passes(
@@ -1044,7 +1060,12 @@ impl Renderer {
                 world.shadow_splits[2],
                 0.0,
             ],
-            camera_pos: [world.camera.position.x, world.camera.position.y, world.camera.position.z, 1.0],
+            camera_pos: [
+                world.camera.position.x,
+                world.camera.position.y,
+                world.camera.position.z,
+                1.0,
+            ],
             light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
             light_color: [
                 world.sun.color[0],
@@ -1396,80 +1417,99 @@ impl Renderer {
         // 5. Dual Kawase blur / bloom passes
         let has_bloom = world.post.bloom_intensity > 1e-4;
         let has_blur = world.post.dof_strength > 1e-4;
+        let premul_bool = alpha_mode == SurfaceAlphaMode::Premultiplied;
         if has_bloom {
-            self.run_blur_pass(
+            self.kawase_blur.encode_pass(
                 device,
                 encoder,
-                0,
                 &render_target.color_view,
                 &self.bloom_half.view,
-                w,
-                h,
-                2.0,
-                world.post.bloom_threshold,
-                premul,
+                BlurPassParams {
+                    src_width_px: w,
+                    src_height_px: h,
+                    offset: 1.5,
+                    mode: KawaseMode::BrightDownsample,
+                    format: RenderTarget::HDR_FORMAT,
+                    bright_threshold: world.post.bloom_threshold,
+                    premultiplied: premul_bool,
+                },
             );
-            self.run_blur_pass(
+            self.kawase_blur.encode_pass(
                 device,
                 encoder,
-                1,
                 &self.bloom_half.view,
                 &self.bloom_quarter.view,
-                self.bloom_half.width_px,
-                self.bloom_half.height_px,
-                0.0,
-                0.0,
-                premul,
+                BlurPassParams {
+                    src_width_px: self.bloom_half.width_px,
+                    src_height_px: self.bloom_half.height_px,
+                    offset: 1.5,
+                    mode: KawaseMode::Downsample,
+                    format: RenderTarget::HDR_FORMAT,
+                    bright_threshold: 0.0,
+                    premultiplied: premul_bool,
+                },
             );
-            self.run_blur_pass(
+            self.kawase_blur.encode_pass(
                 device,
                 encoder,
-                2,
                 &self.bloom_quarter.view,
                 &self.bloom_half.view,
-                self.bloom_quarter.width_px,
-                self.bloom_quarter.height_px,
-                1.0,
-                0.0,
-                premul,
+                BlurPassParams {
+                    src_width_px: self.bloom_quarter.width_px,
+                    src_height_px: self.bloom_quarter.height_px,
+                    offset: 1.5,
+                    mode: KawaseMode::Upsample,
+                    format: RenderTarget::HDR_FORMAT,
+                    bright_threshold: 0.0,
+                    premultiplied: premul_bool,
+                },
             );
         }
         if has_blur {
-            self.run_blur_pass(
+            self.kawase_blur.encode_pass(
                 device,
                 encoder,
-                3,
                 &render_target.color_view,
                 &self.blur_half.view,
-                w,
-                h,
-                0.0,
-                0.0,
-                premul,
+                BlurPassParams {
+                    src_width_px: w,
+                    src_height_px: h,
+                    offset: 1.5,
+                    mode: KawaseMode::Downsample,
+                    format: RenderTarget::HDR_FORMAT,
+                    bright_threshold: 0.0,
+                    premultiplied: premul_bool,
+                },
             );
-            self.run_blur_pass(
+            self.kawase_blur.encode_pass(
                 device,
                 encoder,
-                4,
                 &self.blur_half.view,
                 &self.blur_quarter.view,
-                self.blur_half.width_px,
-                self.blur_half.height_px,
-                0.0,
-                0.0,
-                premul,
+                BlurPassParams {
+                    src_width_px: self.blur_half.width_px,
+                    src_height_px: self.blur_half.height_px,
+                    offset: 1.5,
+                    mode: KawaseMode::Downsample,
+                    format: RenderTarget::HDR_FORMAT,
+                    bright_threshold: 0.0,
+                    premultiplied: premul_bool,
+                },
             );
-            self.run_blur_pass(
+            self.kawase_blur.encode_pass(
                 device,
                 encoder,
-                5,
                 &self.blur_quarter.view,
                 &self.blur_half.view,
-                self.blur_quarter.width_px,
-                self.blur_quarter.height_px,
-                1.0,
-                0.0,
-                premul,
+                BlurPassParams {
+                    src_width_px: self.blur_quarter.width_px,
+                    src_height_px: self.blur_quarter.height_px,
+                    offset: 1.5,
+                    mode: KawaseMode::Upsample,
+                    format: RenderTarget::HDR_FORMAT,
+                    bright_threshold: 0.0,
+                    premultiplied: premul_bool,
+                },
             );
         }
     }
@@ -1554,69 +1594,14 @@ impl Renderer {
         let post_pipe = world
             .post
             .custom_shader
-            .and_then(|id| self.custom_post_shaders.get(id as usize).and_then(Option::as_ref))
+            .and_then(|id| {
+                self.custom_post_shaders
+                    .get(id as usize)
+                    .and_then(Option::as_ref)
+            })
             .map_or(&self.pipelines.pipe_post, |s| &s.pipeline);
         pass.set_pipeline(post_pipe);
         pass.set_bind_group(0, &self.post_bg, &[]);
-        pass.draw(0..3, 0..1);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_blur_pass(
-        &self,
-        device: &Device,
-        encoder: &mut wgpu::CommandEncoder,
-        slot: usize,
-        src_view: &wgpu::TextureView,
-        dst_view: &wgpu::TextureView,
-        src_w: u32,
-        src_h: u32,
-        mode: f32,
-        threshold: f32,
-        premul: f32,
-    ) {
-        let u = BlurUniforms {
-            texel_size: [1.0 / (src_w.max(1) as f32), 1.0 / (src_h.max(1) as f32), 1.5, mode],
-            bloom_params: [threshold, premul, 0.0, 0.0],
-        };
-        device
-            .queue
-            .write_buffer(&self.blur_uniform_bufs[slot], 0, bytemuck::bytes_of(&u));
-
-        let bg = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mani-blur-bg"),
-            layout: &self.blur_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.blur_uniform_bufs[slot].as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
-                },
-            ],
-        });
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mani-blur-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: dst_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipelines.pipe_blur);
-        pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
     }
 
@@ -1688,9 +1673,8 @@ impl Renderer {
             });
         }
 
-        self.pending_instances.sort_by_key(|p| {
-            (p.model_id.index(), p.model_id.generation(), p.culled)
-        });
+        self.pending_instances
+            .sort_by_key(|p| (p.model_id.index(), p.model_id.generation(), p.culled));
 
         let cam_pos = world.camera.position;
         let mut i = 0;
@@ -1877,40 +1861,6 @@ fn create_shadow_frame_bgl(dev: &wgpu::Device) -> wgpu::BindGroupLayout {
             },
             count: None,
         }],
-    })
-}
-
-fn create_blur_bgl(dev: &wgpu::Device) -> wgpu::BindGroupLayout {
-    dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("mani-blur-bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
     })
 }
 
@@ -2194,8 +2144,14 @@ pub fn compute_cascades(world: &World, aspect: f32) -> [[f32; 16]; SHADOW_CASCAD
         let snap_y = (origin_ls.y / texel_world).round() * texel_world - origin_ls.y;
         let snap_mat = Mat4::from_translation(Vec3::new(snap_x, snap_y, 0.0));
 
-        let light_proj =
-            Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.5, pull_back + radius * 2.0);
+        let light_proj = Mat4::orthographic_rh(
+            -radius,
+            radius,
+            -radius,
+            radius,
+            0.5,
+            pull_back + radius * 2.0,
+        );
         *slot = (light_proj * snap_mat * light_view).to_cols_array();
         split_near = split_far;
     }
@@ -2209,7 +2165,9 @@ mod tests {
     #[test]
     fn compute_cascades_produces_finite_matrices_for_persp_ortho_and_vertical_sun() {
         let mut world = World::new();
-        world.camera.set_orbit(Vec3::new(0.0, 1.0, 0.0), 5.0, 0.4, 0.3);
+        world
+            .camera
+            .set_orbit(Vec3::new(0.0, 1.0, 0.0), 5.0, 0.4, 0.3);
 
         for mat in compute_cascades(&world, 16.0 / 9.0) {
             assert!(mat.iter().all(|v| v.is_finite()));

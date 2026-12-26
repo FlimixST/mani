@@ -1,6 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::core::asset::{Material, ShadingModel, Vertex};
+pub use crate::gpu::blur::BlurUniforms;
 use crate::scene::world::Light;
 
 pub const SHADOW_MAP_SIZE: u32 = 1024;
@@ -64,13 +65,6 @@ pub struct ClusterCullUniforms {
     pub inv_proj: [f32; 16],
     pub params: [f32; 4],
     pub grid: [u32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
-pub struct BlurUniforms {
-    pub texel_size: [f32; 4],
-    pub bloom_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -165,7 +159,11 @@ pub fn pack_material_uniforms(mat: &Material) -> MaterialUniforms {
             [
                 mat.metallic,
                 mat.roughness,
-                if mat.normal_texture.is_some() { 1.0 } else { 0.0 },
+                if mat.normal_texture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
                 0.0,
             ]
         } else {

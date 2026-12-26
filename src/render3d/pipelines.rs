@@ -13,14 +13,14 @@ pub const WGSL_SKIN_MORPH: &str = include_str!("../shaders/skin_morph.wgsl");
 pub const WGSL_LIGHT_CULL: &str = include_str!("../shaders/light_cull.wgsl");
 pub const WGSL_SKYBOX: &str = include_str!("../shaders/skybox.wgsl");
 pub const WGSL_PARTICLE: &str = include_str!("../shaders/particle.wgsl");
-pub const WGSL_KAWASE_BLUR: &str = include_str!("../shaders/kawase_blur.wgsl");
 
 const COMMON_INCLUDES: [IncludeEntry<'static>; 1] = [IncludeEntry {
     name: "common.wgsl",
     source: WGSL_COMMON,
 }];
 
-const POST_PREFIX_MSAA: &str = "@group(0) @binding(4) var depth_tex: texture_depth_multisampled_2d;";
+const POST_PREFIX_MSAA: &str =
+    "@group(0) @binding(4) var depth_tex: texture_depth_multisampled_2d;";
 const POST_PREFIX_SINGLE: &str = "@group(0) @binding(4) var depth_tex: texture_depth_2d;";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -51,7 +51,6 @@ pub struct PipelineLayouts {
     pub shadow_opaque: wgpu::PipelineLayout,
     pub shadow_mask: wgpu::PipelineLayout,
     pub frame_only: wgpu::PipelineLayout,
-    pub blur: wgpu::PipelineLayout,
     pub post: wgpu::PipelineLayout,
     pub skin: wgpu::PipelineLayout,
     pub light_cull: wgpu::PipelineLayout,
@@ -66,7 +65,6 @@ pub struct PipelineSet {
     pub pipe_skybox: wgpu::RenderPipeline,
     pub pipe_particle_alpha: wgpu::RenderPipeline,
     pub pipe_particle_additive: wgpu::RenderPipeline,
-    pub pipe_blur: wgpu::RenderPipeline,
     pub pipe_post: wgpu::RenderPipeline,
 
     pub pipe_mmd_opaque_cull: wgpu::RenderPipeline,
@@ -112,23 +110,20 @@ impl PipelineSet {
         });
 
         let shadow_mod = compile_shader(device, WGSL_SHADOW, &[], "mani-shadow")?;
-        let pipe_shadow_opaque = create_shadow_pipeline(device, &layouts.shadow_opaque, &shadow_mod, false);
-        let pipe_shadow_mask = create_shadow_pipeline(device, &layouts.shadow_mask, &shadow_mod, true);
+        let pipe_shadow_opaque =
+            create_shadow_pipeline(device, &layouts.shadow_opaque, &shadow_mod, false);
+        let pipe_shadow_mask =
+            create_shadow_pipeline(device, &layouts.shadow_mask, &shadow_mod, true);
 
         let sky_mod = compile_shader(device, WGSL_SKYBOX, &[], "mani-skybox")?;
-        let pipe_skybox = create_skybox_pipeline(device, &layouts.frame_only, &sky_mod, msaa_samples);
+        let pipe_skybox =
+            create_skybox_pipeline(device, &layouts.frame_only, &sky_mod, msaa_samples);
 
         let part_mod = compile_shader(device, WGSL_PARTICLE, &[], "mani-particle")?;
         let pipe_particle_alpha =
             create_particle_pipeline(device, &layouts.frame_only, &part_mod, false, msaa_samples);
         let pipe_particle_additive =
             create_particle_pipeline(device, &layouts.frame_only, &part_mod, true, msaa_samples);
-
-        let blur_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mani-kawase-blur"),
-            source: wgpu::ShaderSource::Wgsl(WGSL_KAWASE_BLUR.into()),
-        });
-        let pipe_blur = create_blur_pipeline(device, &layouts.blur, &blur_mod);
 
         let post_prefix = if msaa_samples > 1 {
             POST_PREFIX_MSAA
@@ -262,7 +257,6 @@ impl PipelineSet {
             pipe_skybox,
             pipe_particle_alpha,
             pipe_particle_additive,
-            pipe_blur,
             pipe_post,
             pipe_mmd_opaque_cull,
             pipe_mmd_opaque_double,
@@ -322,7 +316,12 @@ pub fn create_custom_post_pipeline(
     } else {
         POST_PREFIX_SINGLE
     };
-    let module = compile_shader(device, wgsl_source, &[post_prefix], "mani-custom-post-shader")?;
+    let module = compile_shader(
+        device,
+        wgsl_source,
+        &[post_prefix],
+        "mani-custom-post-shader",
+    )?;
     Ok(create_post_pipeline(device, layout, &module))
 }
 
@@ -639,38 +638,6 @@ fn create_particle_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format: RenderTarget::HDR_FORMAT,
                 blend: Some(blend),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview: None,
-        cache: None,
-    })
-}
-
-fn create_blur_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("mani-blur-pipe"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: RenderTarget::HDR_FORMAT,
-                blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
