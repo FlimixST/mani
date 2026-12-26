@@ -28,22 +28,28 @@ impl DrawListId {
     }
 }
 
-/// Axis-aligned clip rectangle in screen-space pixels.
+/// Axis-aligned clip rectangle with optional per-corner radii `[tl, tr, br, bl]` in pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipRect {
     pub min: Vec2,
     pub max: Vec2,
+    pub radii: [f32; 4],
 }
 
 impl ClipRect {
     pub const UNBOUNDED: Self = Self {
         min: Vec2::new(-1.0e9, -1.0e9),
         max: Vec2::new(1.0e9, 1.0e9),
+        radii: [0.0; 4],
     };
 
     #[inline]
     pub const fn new(min: Vec2, max: Vec2) -> Self {
-        Self { min, max }
+        Self {
+            min,
+            max,
+            radii: [0.0; 4],
+        }
     }
 
     #[inline]
@@ -51,14 +57,45 @@ impl ClipRect {
         Self {
             min: pos,
             max: pos + size.max(Vec2::ZERO),
+            radii: [0.0; 4],
         }
     }
 
     #[inline]
-    pub fn intersect(self, other: Self) -> Self {
+    pub fn from_pos_size_rounded(pos: Vec2, size: Vec2, radii: [f32; 4]) -> Self {
+        let clamped_size = size.max(Vec2::ZERO);
         Self {
-            min: self.min.max(other.min),
-            max: self.max.min(other.max),
+            min: pos,
+            max: pos + clamped_size,
+            radii: clamp_clip_radii(radii, clamped_size.x, clamped_size.y),
+        }
+    }
+
+    #[inline]
+    pub fn with_radii(mut self, radii: [f32; 4]) -> Self {
+        let size = (self.max - self.min).max(Vec2::ZERO);
+        self.radii = clamp_clip_radii(radii, size.x, size.y);
+        self
+    }
+
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        let min = self.min.max(other.min);
+        let max = self.max.min(other.max);
+        let next = [min.x, min.y, max.x, max.y];
+        let next_w = (max.x - min.x).max(0.0);
+        let next_h = (max.y - min.y).max(0.0);
+        let radii = intersect_clip_radii(
+            self.to_array(),
+            self.radii,
+            other.to_array(),
+            other.radii,
+            next,
+        );
+        Self {
+            min,
+            max,
+            radii: clamp_clip_radii(radii, next_w, next_h),
         }
     }
 
@@ -71,6 +108,60 @@ impl ClipRect {
     pub const fn to_array(self) -> [f32; 4] {
         [self.min.x, self.min.y, self.max.x, self.max.y]
     }
+}
+
+fn clamp_clip_radii(radii: [f32; 4], width: f32, height: f32) -> [f32; 4] {
+    let limit = (width.min(height) * 0.5).max(0.0);
+    radii.map(|r| {
+        if r.is_finite() {
+            r.clamp(0.0, limit)
+        } else {
+            0.0
+        }
+    })
+}
+
+fn intersect_clip_radii(
+    parent: [f32; 4],
+    p_rad: [f32; 4],
+    child: [f32; 4],
+    c_rad: [f32; 4],
+    next: [f32; 4],
+) -> [f32; 4] {
+    let p_tl = ((parent[0] + p_rad[0]) - next[0])
+        .min((parent[1] + p_rad[0]) - next[1])
+        .max(0.0);
+    let c_tl = ((child[0] + c_rad[0]) - next[0])
+        .min((child[1] + c_rad[0]) - next[1])
+        .max(0.0);
+
+    let p_tr = (next[2] - (parent[2] - p_rad[1]))
+        .min((parent[1] + p_rad[1]) - next[1])
+        .max(0.0);
+    let c_tr = (next[2] - (child[2] - c_rad[1]))
+        .min((child[1] + c_rad[1]) - next[1])
+        .max(0.0);
+
+    let p_br = (next[2] - (parent[2] - p_rad[2]))
+        .min(next[3] - (parent[3] - p_rad[2]))
+        .max(0.0);
+    let c_br = (next[2] - (child[2] - c_rad[2]))
+        .min(next[3] - (child[3] - c_rad[2]))
+        .max(0.0);
+
+    let p_bl = ((parent[0] + p_rad[3]) - next[0])
+        .min(next[3] - (parent[3] - p_rad[3]))
+        .max(0.0);
+    let c_bl = ((child[0] + c_rad[3]) - next[0])
+        .min(next[3] - (child[3] - c_rad[3]))
+        .max(0.0);
+
+    [
+        p_tl.max(c_tl),
+        p_tr.max(c_tr),
+        p_br.max(c_br),
+        p_bl.max(c_bl),
+    ]
 }
 
 /// Explicit primitive kind tag stored as `u32` in [`UiQuad`].
@@ -90,6 +181,7 @@ pub mod quad_flags {
     pub const NONE: u32 = 0;
     pub const HAS_BORDER: u32 = 1 << 0;
     pub const PREMULTIPLIED_TEXTURE: u32 = 1 << 1;
+    pub const RADIAL_GRADIENT: u32 = 1 << 2;
 }
 
 /// GPU-ready instanced UI quad uploaded via storage buffer.
@@ -107,6 +199,7 @@ pub struct UiQuad {
     pub border_color: LinearColor,
     pub corner_radii: [f32; 4],
     pub clip_rect: [f32; 4],
+    pub clip_radii: [f32; 4],
     pub border_width: f32,
     pub shadow_blur: f32,
     pub gradient_angle: f32,
@@ -115,7 +208,7 @@ pub struct UiQuad {
     pub _pad: [u32; 3],
 }
 
-const _: () = assert!(size_of::<UiQuad>() == 144);
+const _: () = assert!(size_of::<UiQuad>() == 160);
 
 /// Parameters for a rounded rectangle with optional border and drop shadow.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -330,6 +423,7 @@ impl UiDrawList {
                 border_color: LinearColor::TRANSPARENT,
                 corner_radii: shadow_radii,
                 clip_rect: clip.to_array(),
+                clip_radii: clip.radii,
                 border_width: 0.0,
                 shadow_blur: desc.shadow_blur.max(1.0),
                 gradient_angle: 0.0,
@@ -356,6 +450,7 @@ impl UiDrawList {
             border_color: desc.border_color,
             corner_radii: desc.corner_radii,
             clip_rect: clip.to_array(),
+            clip_radii: clip.radii,
             border_width: desc.border_width.max(0.0),
             shadow_blur: 0.0,
             gradient_angle: 0.0,
@@ -376,6 +471,48 @@ impl UiDrawList {
         angle_rad: f32,
         corner_radii: [f32; 4],
     ) {
+        self.push_gradient_rect_with_flags(
+            pos,
+            size,
+            start_color,
+            end_color,
+            angle_rad,
+            corner_radii,
+            quad_flags::NONE,
+        );
+    }
+
+    /// Emits a rounded radial-gradient rectangle from center (`start_color`) to edge (`end_color`).
+    pub fn push_radial_gradient_rect(
+        &mut self,
+        pos: Vec2,
+        size: Vec2,
+        start_color: LinearColor,
+        end_color: LinearColor,
+        corner_radii: [f32; 4],
+    ) {
+        self.push_gradient_rect_with_flags(
+            pos,
+            size,
+            start_color,
+            end_color,
+            0.0,
+            corner_radii,
+            quad_flags::RADIAL_GRADIENT,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_gradient_rect_with_flags(
+        &mut self,
+        pos: Vec2,
+        size: Vec2,
+        start_color: LinearColor,
+        end_color: LinearColor,
+        angle_rad: f32,
+        corner_radii: [f32; 4],
+        flags: u32,
+    ) {
         let clip = self.current_clip();
         if clip.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
             return;
@@ -390,11 +527,12 @@ impl UiDrawList {
             border_color: LinearColor::TRANSPARENT,
             corner_radii,
             clip_rect: clip.to_array(),
+            clip_radii: clip.radii,
             border_width: 0.0,
             shadow_blur: 0.0,
             gradient_angle: angle_rad,
             kind: UiQuadKind::GradientRect as u32,
-            flags: quad_flags::NONE,
+            flags,
             _pad: [0; 3],
         };
         self.push_atlas_command_quad(quad);
@@ -426,6 +564,7 @@ impl UiDrawList {
             border_color: LinearColor::TRANSPARENT,
             corner_radii,
             clip_rect: clip.to_array(),
+            clip_radii: clip.radii,
             border_width: 0.0,
             shadow_blur: 0.0,
             gradient_angle: 0.0,
@@ -467,6 +606,7 @@ impl UiDrawList {
             border_color: LinearColor::TRANSPARENT,
             corner_radii: [0.0; 4],
             clip_rect: clip.to_array(),
+            clip_radii: clip.radii,
             border_width: 0.0,
             shadow_blur: 0.0,
             gradient_angle: 0.0,
@@ -502,6 +642,7 @@ impl UiDrawList {
             border_color: LinearColor::TRANSPARENT,
             corner_radii: [0.0; 4],
             clip_rect: clip.to_array(),
+            clip_radii: clip.radii,
             border_width: 0.0,
             shadow_blur: 0.0,
             gradient_angle: 0.0,

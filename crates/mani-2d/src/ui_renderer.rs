@@ -38,6 +38,7 @@ struct UiQuad {
     border_color: vec4<f32>,
     corner_radii: vec4<f32>,
     clip_rect: vec4<f32>,
+    clip_radii: vec4<f32>,
     border_width: f32,
     shadow_blur: f32,
     gradient_angle: f32,
@@ -105,9 +106,18 @@ fn vs_main(
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let q = quads[in.instance_idx];
-    if (in.screen_px.x < q.clip_rect.x || in.screen_px.y < q.clip_rect.y ||
-        in.screen_px.x > q.clip_rect.z || in.screen_px.y > q.clip_rect.w) {
-        discard;
+    let in_clip_bounds = in.screen_px.x >= q.clip_rect.x && in.screen_px.y >= q.clip_rect.y &&
+        in.screen_px.x <= q.clip_rect.z && in.screen_px.y <= q.clip_rect.w;
+    var clip_mask = select(0.0, 1.0, in_clip_bounds);
+    let max_clip_r = max(
+        max(q.clip_radii.x, q.clip_radii.y),
+        max(q.clip_radii.z, q.clip_radii.w),
+    );
+    if (clip_mask > 0.0 && max_clip_r > 0.0) {
+        let clip_half = max((q.clip_rect.zw - q.clip_rect.xy) * 0.5, vec2<f32>(0.0));
+        let clip_center = q.clip_rect.xy + clip_half;
+        let clip_dist = rounded_box_sdf(in.screen_px - clip_center, clip_half, q.clip_radii);
+        clip_mask = smoothstep(0.5, -0.5, clip_dist);
     }
 
     let half_size = q.size * 0.5;
@@ -117,9 +127,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     var out_color = q.color;
     if (q.kind == 1u) {
-        let dir = vec2<f32>(cos(q.gradient_angle), sin(q.gradient_angle));
         let norm_p = (in.local_px / max(q.size, vec2<f32>(1.0, 1.0))) - vec2<f32>(0.5);
-        let t = clamp(dot(norm_p, dir) + 0.5, 0.0, 1.0);
+        var t: f32;
+        if ((q.flags & 4u) != 0u) {
+            t = clamp(length(norm_p * 2.0), 0.0, 1.0);
+        } else {
+            let dir = vec2<f32>(cos(q.gradient_angle), sin(q.gradient_angle));
+            t = clamp(dot(norm_p, dir) + 0.5, 0.0, 1.0);
+        }
         out_color = mix(q.color, q.color_end, t);
         out_color.a *= shape_alpha;
     } else if (q.kind == 2u) {
@@ -158,6 +173,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
+    out_color.a *= clip_mask;
     if (out_color.a <= 0.0001) {
         discard;
     }
@@ -1175,5 +1191,34 @@ fn fs_main() -> @location(0) vec4<f32> {
         let bottom_right = (24 * 32 + 24) * 4;
         assert!(px[top_left + 2] > 200);
         assert!(px[bottom_right] > 200 && px[bottom_right + 3] > 200);
+    }
+
+    #[test]
+    fn rounded_clip_masks_quad_corners_on_gpu() {
+        let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
+            return;
+        };
+        let mut shaders = ShaderRegistry::new();
+        let mut renderer = UiRenderer::new(&ctx, &mut shaders).unwrap();
+
+        let mut list = UiDrawList::new();
+        list.push_clip(ClipRect::from_pos_size_rounded(
+            Vec2::ZERO,
+            Vec2::splat(32.0),
+            [12.0; 4],
+        ));
+        list.push_rect(
+            Vec2::ZERO,
+            Vec2::splat(32.0),
+            LinearColor::new(1.0, 1.0, 1.0, 1.0),
+        );
+        let _ = list.pop_clip();
+
+        let px = render_and_readback_rgba(&ctx, &shaders, &mut renderer, &list, 32, 32);
+        // Corner pixel (1, 1) lies outside the r=12 rounded clip; center (16, 16) is inside.
+        let corner = (32 + 1) * 4;
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(px[corner + 3], 0);
+        assert!(px[center + 3] > 240);
     }
 }
