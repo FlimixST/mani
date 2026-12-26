@@ -422,7 +422,7 @@ impl Renderer3D {
         )?;
 
         if let Some(hdr) = hdr_tex {
-            self.post_stack.execute(
+            self.post_stack.execute_with_depth(
                 ctx,
                 &mut encoder,
                 &mut self.transient_pool,
@@ -430,6 +430,7 @@ impl Renderer3D {
                 registry,
                 &hdr.view,
                 target.color_view(),
+                Some(depth_view),
                 HDR_FORMAT,
                 desc.format,
                 width,

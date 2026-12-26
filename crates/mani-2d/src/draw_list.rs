@@ -64,6 +64,7 @@ pub enum UiQuadKind {
     Textured = 2,
     TextMask = 3,
     Shadow = 4,
+    ColorGlyph = 5,
 }
 
 /// Explicit `u32` bitflags for [`UiQuad`].
@@ -451,6 +452,41 @@ impl UiDrawList {
         self.push_atlas_command_quad(quad);
     }
 
+    /// Emits an untinted RGBA glyph quad sampling the color glyph atlas.
+    pub fn push_color_glyph_quad(
+        &mut self,
+        rect: AtlasRect,
+        color_atlas_size: (u32, u32),
+        pos: Vec2,
+        size: Vec2,
+        alpha: f32,
+    ) {
+        let clip = self.current_clip();
+        if clip.is_empty() || rect.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+            return;
+        }
+        let uv_min = rect.uv_min(color_atlas_size.0, color_atlas_size.1);
+        let uv_max = rect.uv_max(color_atlas_size.0, color_atlas_size.1);
+        let quad = UiQuad {
+            pos: pos.to_array(),
+            size: size.to_array(),
+            uv_min: uv_min.to_array(),
+            uv_max: uv_max.to_array(),
+            color: LinearColor::WHITE.with_alpha(alpha.clamp(0.0, 1.0)),
+            color_end: LinearColor::TRANSPARENT,
+            border_color: LinearColor::TRANSPARENT,
+            corner_radii: [0.0; 4],
+            clip_rect: clip.to_array(),
+            border_width: 0.0,
+            shadow_blur: 0.0,
+            gradient_angle: 0.0,
+            kind: UiQuadKind::ColorGlyph as u32,
+            flags: quad_flags::NONE,
+            _pad: [0; 3],
+        };
+        self.push_atlas_command_quad(quad);
+    }
+
     /// Emits all rasterized glyphs of a [`ShapedText`] run at `origin`.
     pub fn push_text_run(
         &mut self,
@@ -459,24 +495,41 @@ impl UiDrawList {
         atlas_size: (u32, u32),
         color: LinearColor,
     ) {
+        self.push_text_run_with_color_atlas(origin, shaped, atlas_size, atlas_size, color);
+    }
+
+    /// Emits all rasterized glyphs of a [`ShapedText`] run using explicit mask and color atlas sizes.
+    pub fn push_text_run_with_color_atlas(
+        &mut self,
+        origin: Vec2,
+        shaped: &ShapedText,
+        mask_atlas_size: (u32, u32),
+        color_atlas_size: (u32, u32),
+        color: LinearColor,
+    ) {
         let clip = self.current_clip();
         if clip.is_empty() || shaped.glyphs.is_empty() {
             return;
         }
         for glyph in &shaped.glyphs {
-            let tint = if glyph.is_color {
-                LinearColor::WHITE.with_alpha(color.a)
+            if glyph.is_color {
+                self.push_color_glyph_quad(
+                    glyph.rect,
+                    color_atlas_size,
+                    origin + glyph.offset,
+                    glyph.size,
+                    color.a,
+                );
             } else {
-                color
-            };
-            self.push_atlas_quad(
-                glyph.rect,
-                atlas_size,
-                origin + glyph.offset,
-                glyph.size,
-                tint,
-                !glyph.is_color,
-            );
+                self.push_atlas_quad(
+                    glyph.rect,
+                    mask_atlas_size,
+                    origin + glyph.offset,
+                    glyph.size,
+                    color,
+                    true,
+                );
+            }
         }
     }
 
@@ -642,5 +695,68 @@ mod tests {
 
         assert_eq!(list.quads().len(), 3);
         assert_eq!(list.commands().len(), 2);
+    }
+
+    #[test]
+    fn text_run_emits_tinted_mask_and_untinted_color_glyph_quads() {
+        use crate::font::{FontAtlas, GlyphPlacement, TextMetrics};
+
+        let mut fonts = FontAtlas::new_empty(64, 64).unwrap();
+        let mask_rect = fonts
+            .atlas_mut()
+            .insert_alpha(8, 12, &[255u8; 8 * 12])
+            .unwrap();
+        let color_rect = fonts
+            .color_atlas_mut()
+            .insert_rgba(16, 16, &[255u8; 16 * 16 * 4])
+            .unwrap();
+
+        let shaped = ShapedText {
+            glyphs: vec![
+                GlyphPlacement {
+                    rect: mask_rect,
+                    offset: Vec2::new(0.0, 2.0),
+                    size: Vec2::new(8.0, 12.0),
+                    is_color: false,
+                },
+                GlyphPlacement {
+                    rect: color_rect,
+                    offset: Vec2::new(10.0, 0.0),
+                    size: Vec2::new(16.0, 16.0),
+                    is_color: true,
+                },
+            ],
+            metrics: TextMetrics {
+                width: 26.0,
+                height: 16.0,
+                line_count: 1,
+            },
+        };
+
+        let text_color = LinearColor::new(0.8, 0.2, 0.1, 0.75);
+        let mut list = UiDrawList::new();
+        list.push_text_run_with_color_atlas(
+            Vec2::new(4.0, 6.0),
+            &shaped,
+            fonts.atlas().size(),
+            fonts.color_atlas().size(),
+            text_color,
+        );
+
+        assert_eq!(list.quads().len(), 2);
+        assert_eq!(
+            list.commands(),
+            &[UiDrawCommand::AtlasQuads { range: 0..2 }]
+        );
+
+        let mask_quad = list.quads()[0];
+        assert_eq!(mask_quad.kind, UiQuadKind::TextMask as u32);
+        assert_eq!(mask_quad.color, text_color);
+
+        let color_quad = list.quads()[1];
+        assert_eq!(color_quad.kind, UiQuadKind::ColorGlyph as u32);
+        assert_eq!(color_quad.color, LinearColor::WHITE.with_alpha(0.75));
+        assert_eq!(color_quad.uv_min, color_rect.uv_min(64, 64).to_array());
+        assert_eq!(color_quad.uv_max, color_rect.uv_max(64, 64).to_array());
     }
 }

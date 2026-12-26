@@ -14,6 +14,7 @@ use mani_shader::{ShaderId, ShaderRegistry};
 use crate::atlas::{Atlas, AtlasId};
 use crate::draw_list::{ClipRect, UiDrawCommand, UiDrawList, UiQuad};
 use crate::error::Error2D;
+use crate::font::FontAtlas;
 
 const INITIAL_QUAD_CAPACITY: usize = 256;
 const INITIAL_UNIFORM_RING_BYTES: u64 = 16 * 1024;
@@ -59,6 +60,8 @@ struct VertexOut {
 @group(1) @binding(0) var<storage, read> quads: array<UiQuad>;
 @group(2) @binding(0) var tex: texture_2d<f32>;
 @group(2) @binding(1) var tex_sampler: sampler;
+@group(3) @binding(0) var color_glyph_tex: texture_2d<f32>;
+@group(3) @binding(1) var color_glyph_sampler: sampler;
 
 fn rounded_box_sdf(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
     let r_right = select(radii.z, radii.y, p.y < 0.0);
@@ -133,6 +136,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let shadow_dist = rounded_box_sdf(centered, max(inset, vec2<f32>(1.0)), q.corner_radii);
         let falloff = 1.0 - smoothstep(-blur, blur, shadow_dist);
         out_color = vec4<f32>(q.color.rgb, q.color.a * falloff * falloff);
+    } else if (q.kind == 5u) {
+        let glyph = textureSample(color_glyph_tex, color_glyph_sampler, in.uv);
+        out_color = vec4<f32>(glyph.rgb, glyph.a * q.color.a);
     } else {
         if ((q.flags & 1u) != 0u && q.border_width > 0.0) {
             let inner = smoothstep(-q.border_width - aa, -q.border_width + aa, dist);
@@ -182,6 +188,95 @@ struct CachedTextureBg {
 }
 
 #[derive(Debug)]
+struct SyncedAtlas {
+    atlas_id: Option<AtlasId>,
+    version: Version,
+    size: (u32, u32),
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+impl SyncedAtlas {
+    fn new_fallback(ctx: &GpuContext, layout: &wgpu::BindGroupLayout, label: &str) -> Self {
+        let texture = create_atlas_texture(ctx.device(), 1, 1, label);
+        ctx.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = create_texture_bg(ctx, layout, &view, SamplerKey::LINEAR_CLAMP);
+        Self {
+            atlas_id: None,
+            version: Version::INITIAL,
+            size: (1, 1),
+            texture,
+            bind_group,
+        }
+    }
+
+    fn sync(
+        &mut self,
+        ctx: &GpuContext,
+        layout: &wgpu::BindGroupLayout,
+        atlas: &mut Atlas,
+        label: &str,
+    ) -> bool {
+        let size = atlas.size();
+        let needs_recreate = self.atlas_id != Some(atlas.id()) || self.size != size;
+
+        if needs_recreate {
+            let texture = create_atlas_texture(ctx.device(), size.0, size.1, label);
+            upload_atlas_rows(ctx.queue(), &texture, size.0, 0, size.1, atlas.pixels());
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.bind_group = create_texture_bg(ctx, layout, &view, SamplerKey::LINEAR_CLAMP);
+            self.texture = texture;
+            self.size = size;
+            self.atlas_id = Some(atlas.id());
+            self.version = atlas.version();
+            atlas.mark_clean();
+            return true;
+        }
+
+        if !atlas.needs_sync(self.version) {
+            return false;
+        }
+
+        if let Some(band) = atlas.dirty_band() {
+            let row_count = band.row_count();
+            if row_count > 0 {
+                let bytes = atlas.band_bytes(band);
+                upload_atlas_rows(
+                    ctx.queue(),
+                    &self.texture,
+                    size.0,
+                    band.y_min,
+                    row_count,
+                    bytes,
+                );
+            }
+        }
+        self.version = atlas.version();
+        atlas.mark_clean();
+        true
+    }
+}
+
+#[derive(Debug)]
 enum PreparedUiCommand {
     AtlasQuads {
         range: Range<u32>,
@@ -224,11 +319,8 @@ pub struct UiRenderer {
     quad_bind_group: wgpu::BindGroup,
     quad_buffer_capacity: usize,
     last_draw_list_version: Option<Version>,
-    synced_atlas_id: Option<AtlasId>,
-    synced_atlas_version: Version,
-    atlas_size: (u32, u32),
-    atlas_texture: Option<wgpu::Texture>,
-    atlas_bind_group: wgpu::BindGroup,
+    atlas: SyncedAtlas,
+    color_atlas: SyncedAtlas,
     texture_bind_groups: HashMap<TextureId, CachedTextureBg>,
     frame_index: u64,
 }
@@ -306,7 +398,12 @@ impl UiRenderer {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mani_2d_ui_pipeline_layout"),
-            bind_group_layouts: &[&view_layout, &quads_layout, &texture_layout],
+            bind_group_layouts: &[
+                &view_layout,
+                &quads_layout,
+                &texture_layout,
+                &texture_layout,
+            ],
             push_constant_ranges: &[],
         });
 
@@ -331,33 +428,8 @@ impl UiRenderer {
         let quad_buffer_capacity = quad_buffer.capacity();
         let quad_bind_group = create_quad_storage_bg(device, &quads_layout, quad_buffer.buffer());
 
-        let fallback_tex = create_atlas_texture(device, 1, 1);
-        ctx.queue().write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &fallback_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let fallback_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let atlas_bind_group = create_texture_bg(
-            ctx,
-            &texture_layout,
-            &fallback_view,
-            SamplerKey::LINEAR_CLAMP,
-        );
+        let atlas = SyncedAtlas::new_fallback(ctx, &texture_layout, "mani_2d_ui_atlas");
+        let color_atlas = SyncedAtlas::new_fallback(ctx, &texture_layout, "mani_2d_ui_color_atlas");
 
         Ok(Self {
             shader_id,
@@ -376,11 +448,8 @@ impl UiRenderer {
             quad_bind_group,
             quad_buffer_capacity,
             last_draw_list_version: None,
-            synced_atlas_id: None,
-            synced_atlas_version: Version::INITIAL,
-            atlas_size: (1, 1),
-            atlas_texture: Some(fallback_tex),
-            atlas_bind_group,
+            atlas,
+            color_atlas,
             texture_bind_groups: HashMap::new(),
             frame_index: 0,
         })
@@ -401,37 +470,33 @@ impl UiRenderer {
     ///
     /// Returns `true` when GPU texture data was uploaded and `false` when already in sync.
     pub fn sync_atlas(&mut self, ctx: &GpuContext, atlas: &mut Atlas) -> bool {
-        let size = atlas.size();
-        let needs_recreate = self.synced_atlas_id != Some(atlas.id()) || self.atlas_size != size;
+        self.atlas
+            .sync(ctx, &self.texture_layout, atlas, "mani_2d_ui_atlas")
+    }
 
-        if needs_recreate {
-            let texture = create_atlas_texture(ctx.device(), size.0, size.1);
-            upload_atlas_rows(ctx.queue(), &texture, size.0, 0, size.1, atlas.pixels());
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.atlas_bind_group =
-                create_texture_bg(ctx, &self.texture_layout, &view, SamplerKey::LINEAR_CLAMP);
-            self.atlas_texture = Some(texture);
-            self.atlas_size = size;
-            self.synced_atlas_id = Some(atlas.id());
-            self.synced_atlas_version = atlas.version();
-            atlas.mark_clean();
-            return true;
-        }
+    /// Uploads only the dirty row band of the RGBA color glyph atlas.
+    ///
+    /// Returns `true` when GPU texture data was uploaded and `false` when already in sync.
+    pub fn sync_color_atlas(&mut self, ctx: &GpuContext, atlas: &mut Atlas) -> bool {
+        self.color_atlas
+            .sync(ctx, &self.texture_layout, atlas, "mani_2d_ui_color_atlas")
+    }
 
-        if !atlas.needs_sync(self.synced_atlas_version) {
-            return false;
-        }
-
-        if let (Some(texture), Some(band)) = (self.atlas_texture.as_ref(), atlas.dirty_band()) {
-            let row_count = band.row_count();
-            if row_count > 0 {
-                let bytes = atlas.band_bytes(band);
-                upload_atlas_rows(ctx.queue(), texture, size.0, band.y_min, row_count, bytes);
-            }
-        }
-        self.synced_atlas_version = atlas.version();
-        atlas.mark_clean();
-        true
+    /// Syncs both the mask atlas and RGBA color glyph atlas of `font_atlas`.
+    pub fn sync_font_atlas(&mut self, ctx: &GpuContext, font_atlas: &mut FontAtlas) -> bool {
+        let mask_synced = self.atlas.sync(
+            ctx,
+            &self.texture_layout,
+            font_atlas.atlas_mut(),
+            "mani_2d_ui_atlas",
+        );
+        let color_synced = self.color_atlas.sync(
+            ctx,
+            &self.texture_layout,
+            font_atlas.color_atlas_mut(),
+            "mani_2d_ui_color_atlas",
+        );
+        mask_synced || color_synced
     }
 
     /// Uploads `draw_list` quads only when its [`Version`] changed and prepares a render pass view.
@@ -545,7 +610,8 @@ impl UiRenderer {
                     pass.set_pipeline(&prepared.pipeline);
                     pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
                     pass.set_bind_group(1, &self.quad_bind_group, &[]);
-                    pass.set_bind_group(2, &self.atlas_bind_group, &[]);
+                    pass.set_bind_group(2, &self.atlas.bind_group, &[]);
+                    pass.set_bind_group(3, &self.color_atlas.bind_group, &[]);
                     pass.draw(0..6, range.clone());
                 }
                 PreparedUiCommand::TexturedQuads { texture_id, range } => {
@@ -556,6 +622,7 @@ impl UiRenderer {
                     pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
                     pass.set_bind_group(1, &self.quad_bind_group, &[]);
                     pass.set_bind_group(2, &entry.bind_group, &[]);
+                    pass.set_bind_group(3, &self.color_atlas.bind_group, &[]);
                     pass.draw(0..6, range.clone());
                 }
                 PreparedUiCommand::CustomShader {
@@ -755,9 +822,14 @@ fn create_texture_bg(
     })
 }
 
-fn create_atlas_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+fn create_atlas_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("mani_2d_ui_atlas"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),

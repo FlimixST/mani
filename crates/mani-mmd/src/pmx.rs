@@ -9,8 +9,15 @@ use rmmd::pmx::{
     RigidBody as PmxRigidBody, Skinning, SphereMode as PmxSphereMode, Vertex as PmxVertex,
 };
 
-use crate::coords::{MMD_TO_METERS, mmd_dir_to_rh, mmd_pos_to_rh};
+use crate::coords::{
+    MMD_TO_METERS, mmd_angular_limits_to_rh, mmd_dir_to_rh, mmd_pos_to_rh, mmd_quat_to_rh,
+};
 use crate::error::MmdError;
+use crate::ik::{MAX_IK_LOOPS, MmdAppendBone, MmdIkChain, MmdIkLink};
+use crate::morphs::{
+    MmdBoneMorphOffset, MmdGroupMorphOffset, MmdMaterialMorphOffset, MmdMaterialMorphOp,
+    MmdMorphData, MmdMorphEntry, MmdMorphTable, MmdUvMorphOffset,
+};
 
 /// MMD sphere map blending mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -75,6 +82,9 @@ pub struct LoadedPmx {
     pub mesh: MeshData,
     pub skeleton: Skeleton,
     pub morphs: Option<MorphTargetSet>,
+    pub morph_table: MmdMorphTable,
+    pub ik_chains: Vec<MmdIkChain>,
+    pub append_bones: Vec<MmdAppendBone>,
     pub materials: Vec<MmdMaterial>,
     pub texture_paths: Vec<String>,
     pub sdef_vertices: Vec<SdefVertex>,
@@ -123,6 +133,9 @@ pub fn from_pmx(model: &PmxModel, resource_dir: &Path) -> Result<LoadedPmx, MmdE
         convert_materials(&model.materials, texture_paths.len(), indices.len())?;
     let skeleton = build_skeleton(&model.bones)?;
     let morphs = build_morphs(model, vertex_count_u32)?;
+    let morph_table = build_morph_table(model, vertex_count_u32, bone_count, materials.len());
+    let ik_chains = extract_ik_chains(&model.bones);
+    let append_bones = extract_append_bones(&model.bones);
     let sdef_vertices = if has_sdef {
         pack_sdef_vertices(&model.vertices)
     } else {
@@ -151,6 +164,9 @@ pub fn from_pmx(model: &PmxModel, resource_dir: &Path) -> Result<LoadedPmx, MmdE
         mesh,
         skeleton,
         morphs,
+        morph_table,
+        ik_chains,
+        append_bones,
         materials,
         texture_paths,
         sdef_vertices,
@@ -488,6 +504,289 @@ fn resolve_bone_parent(raw: i32, self_idx: usize, bone_count: usize) -> Option<u
     } else {
         None
     }
+}
+
+fn resolve_bone_index_u32(raw: i32, bone_count: usize) -> Option<u32> {
+    let idx = usize::try_from(raw).ok()?;
+    if idx < bone_count {
+        u32::try_from(idx).ok()
+    } else {
+        None
+    }
+}
+
+fn extract_ik_chains(src_bones: &[rmmd::pmx::Bone]) -> Vec<MmdIkChain> {
+    let bone_count = src_bones.len();
+    let mut ordered: Vec<(i32, usize, &rmmd::pmx::IkData)> = Vec::new();
+    for (idx, bone) in src_bones.iter().enumerate() {
+        if bone.flags.ik
+            && let Some(ik) = bone.ik.as_ref()
+        {
+            ordered.push((bone.layer, idx, ik));
+        }
+    }
+    ordered.sort_by_key(|&(layer, idx, _)| (layer, idx));
+
+    let mut chains = Vec::with_capacity(ordered.len());
+    for (_, bone_idx, ik) in ordered {
+        let Ok(ik_bone_index) = u32::try_from(bone_idx) else {
+            continue;
+        };
+        let Some(effector_bone_index) = resolve_bone_index_u32(ik.target_index, bone_count) else {
+            continue;
+        };
+        let loop_count = u32::try_from(ik.loop_count.max(0))
+            .unwrap_or(MAX_IK_LOOPS)
+            .min(MAX_IK_LOOPS);
+        let max_angle_rad = if ik.limit_rad.is_finite() && ik.limit_rad > 0.0 {
+            ik.limit_rad
+        } else {
+            std::f32::consts::PI
+        };
+
+        let mut links = Vec::with_capacity(ik.links.len());
+        for link in &ik.links {
+            let Some(link_bone_index) = resolve_bone_index_u32(link.bone_index, bone_count) else {
+                continue;
+            };
+            let angle_limits = if link.has_limits {
+                let (mut min_rh, mut max_rh) =
+                    mmd_angular_limits_to_rh(link.limit_min_rad, link.limit_max_rad);
+                for axis in 0..3 {
+                    if !min_rh[axis].is_finite() {
+                        min_rh[axis] = 0.0;
+                    }
+                    if !max_rh[axis].is_finite() {
+                        max_rh[axis] = 0.0;
+                    }
+                    if min_rh[axis] > max_rh[axis] {
+                        std::mem::swap(&mut min_rh[axis], &mut max_rh[axis]);
+                    }
+                }
+                Some((min_rh, max_rh))
+            } else {
+                None
+            };
+            links.push(MmdIkLink {
+                bone_index: link_bone_index,
+                angle_limits,
+            });
+        }
+
+        if !links.is_empty() {
+            chains.push(MmdIkChain {
+                ik_bone_index,
+                effector_bone_index,
+                loop_count,
+                max_angle_rad,
+                links,
+            });
+        }
+    }
+    chains
+}
+
+fn extract_append_bones(src_bones: &[rmmd::pmx::Bone]) -> Vec<MmdAppendBone> {
+    let bone_count = src_bones.len();
+    let mut append_bones = Vec::new();
+    for (idx, bone) in src_bones.iter().enumerate() {
+        if !bone.flags.inherit_rotation && !bone.flags.inherit_translation {
+            continue;
+        }
+        let Ok(bone_index) = u32::try_from(idx) else {
+            continue;
+        };
+        let Some(parent_bone_index) =
+            resolve_bone_parent(bone.inherit_parent_index, idx, bone_count)
+        else {
+            continue;
+        };
+        let factor = if bone.inherit_weight.is_finite() {
+            bone.inherit_weight
+        } else {
+            0.0
+        };
+        append_bones.push(MmdAppendBone {
+            bone_index,
+            parent_bone_index,
+            factor,
+            inherit_rotation: bone.flags.inherit_rotation,
+            inherit_translation: bone.flags.inherit_translation,
+        });
+    }
+    append_bones
+}
+
+fn build_morph_table(
+    model: &PmxModel,
+    vertex_count: u32,
+    bone_count: usize,
+    material_count: usize,
+) -> MmdMorphTable {
+    let morph_count = model.morphs.len();
+    let mut entries = Vec::with_capacity(morph_count);
+
+    for (morph_idx, morph) in model.morphs.iter().enumerate() {
+        let name = pick_name(&morph.name_jp, &morph.name_en);
+        let (vertex_target_index, data) = match &morph.data {
+            PmxMorphData::Vertex(_) => (u32::try_from(morph_idx).ok(), MmdMorphData::Vertex),
+            PmxMorphData::Group(items) | PmxMorphData::Flip(items) => {
+                let mut offsets = Vec::with_capacity(items.len());
+                for item in items {
+                    let Ok(child_idx) = usize::try_from(item.morph_index) else {
+                        continue;
+                    };
+                    if child_idx < morph_count
+                        && child_idx != morph_idx
+                        && let Ok(child_u32) = u32::try_from(child_idx)
+                    {
+                        offsets.push(MmdGroupMorphOffset {
+                            morph_index: child_u32,
+                            weight: sanitize_finite(item.weight),
+                        });
+                    }
+                }
+                (None, MmdMorphData::Group(offsets))
+            }
+            PmxMorphData::Bone(items) => {
+                let mut offsets = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(bone_index) = resolve_bone_index_u32(item.bone_index, bone_count)
+                    else {
+                        continue;
+                    };
+                    offsets.push(MmdBoneMorphOffset {
+                        bone_index,
+                        translation: mmd_pos_to_rh(item.translation),
+                        rotation: mmd_quat_to_rh(item.rotation),
+                    });
+                }
+                (None, MmdMorphData::Bone(offsets))
+            }
+            PmxMorphData::Material(items) => {
+                let offsets = convert_material_morph_offsets(items, material_count);
+                (None, MmdMorphData::Material(offsets))
+            }
+            PmxMorphData::Uv(items) => (
+                None,
+                MmdMorphData::Uv(convert_uv_offsets(items, 0, vertex_count)),
+            ),
+            PmxMorphData::Uv1(items) => (
+                None,
+                MmdMorphData::Uv(convert_uv_offsets(items, 1, vertex_count)),
+            ),
+            PmxMorphData::Uv2(items) => (
+                None,
+                MmdMorphData::Uv(convert_uv_offsets(items, 2, vertex_count)),
+            ),
+            PmxMorphData::Uv3(items) => (
+                None,
+                MmdMorphData::Uv(convert_uv_offsets(items, 3, vertex_count)),
+            ),
+            PmxMorphData::Uv4(items) => (
+                None,
+                MmdMorphData::Uv(convert_uv_offsets(items, 4, vertex_count)),
+            ),
+            PmxMorphData::Impulse(_) => (None, MmdMorphData::Unsupported),
+        };
+
+        entries.push(MmdMorphEntry {
+            name,
+            panel: morph.panel,
+            vertex_target_index,
+            data,
+        });
+    }
+
+    MmdMorphTable::new(entries)
+}
+
+fn convert_material_morph_offsets(
+    items: &[rmmd::pmx::MaterialMorphOffset],
+    material_count: usize,
+) -> Vec<MmdMaterialMorphOffset> {
+    let mut offsets = Vec::with_capacity(items.len());
+    for item in items {
+        let material_index = if item.material_index < 0 {
+            None
+        } else {
+            let Ok(idx) = usize::try_from(item.material_index) else {
+                continue;
+            };
+            if idx >= material_count {
+                continue;
+            }
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                continue;
+            };
+            Some(idx_u32)
+        };
+        let op = if item.operation == 0 {
+            MmdMaterialMorphOp::Multiply
+        } else {
+            MmdMaterialMorphOp::Add
+        };
+        let edge_size = match op {
+            MmdMaterialMorphOp::Multiply => sanitize_finite(item.edge_size),
+            MmdMaterialMorphOp::Add => sanitize_finite(item.edge_size) * MMD_TO_METERS * 0.02,
+        };
+        offsets.push(MmdMaterialMorphOffset {
+            material_index,
+            op,
+            diffuse: sanitize_arr4(item.diffuse),
+            specular: sanitize_arr3(item.specular),
+            specular_power: sanitize_finite(item.specular_power),
+            ambient: sanitize_arr3(item.ambient),
+            edge_color: sanitize_arr4(item.edge_color),
+            edge_size,
+            tex_tint: sanitize_arr4(item.texture_tint),
+            sphere_tint: sanitize_arr4(item.sphere_tint),
+            toon_tint: sanitize_arr4(item.toon_tint),
+        });
+    }
+    offsets
+}
+
+fn convert_uv_offsets(
+    items: &[rmmd::pmx::UvMorphOffset],
+    channel: u8,
+    vertex_count: u32,
+) -> Vec<MmdUvMorphOffset> {
+    let mut offsets = Vec::with_capacity(items.len());
+    for item in items {
+        if item.vertex_index < vertex_count {
+            offsets.push(MmdUvMorphOffset {
+                vertex_index: item.vertex_index,
+                channel,
+                offset: sanitize_arr4(item.offset),
+            });
+        }
+    }
+    offsets
+}
+
+#[inline]
+fn sanitize_finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn sanitize_arr3(v: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_finite(v[0]),
+        sanitize_finite(v[1]),
+        sanitize_finite(v[2]),
+    ]
+}
+
+#[inline]
+fn sanitize_arr4(v: [f32; 4]) -> [f32; 4] {
+    [
+        sanitize_finite(v[0]),
+        sanitize_finite(v[1]),
+        sanitize_finite(v[2]),
+        sanitize_finite(v[3]),
+    ]
 }
 
 fn resolve_texture_index(raw: i32, texture_count: usize) -> Option<u32> {

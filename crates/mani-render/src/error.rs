@@ -44,4 +44,7 @@ pub enum RenderError {
 
     #[error("IBL bake failed: {0}")]
     IblBake(&'static str),
+
+    #[error("IBL load failed: {0}")]
+    IblLoad(String),
 }

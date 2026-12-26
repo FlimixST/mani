@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
+image.workspace = true
 mani-core.workspace = true
 mani-gpu.workspace = true
 mani-shader.workspace = true

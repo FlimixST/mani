@@ -11,6 +11,9 @@ use crate::atlas::{Atlas, AtlasRect};
 use crate::error::Error2D;
 
 const DEFAULT_TEXT_CACHE_MAX: usize = 1024;
+const FONT_WEIGHT_MIN: u16 = 100;
+const FONT_WEIGHT_MAX: u16 = 900;
+const FONT_WEIGHT_DEFAULT: u16 = 400;
 
 /// Styling parameters for text shaping and layout.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,13 +26,27 @@ pub struct TextStyle {
     pub family: Option<String>,
 }
 
+impl TextStyle {
+    /// Returns the numeric weight clamped to the valid CSS/OpenType range 100..=900.
+    #[inline]
+    pub const fn clamped_weight(&self) -> u16 {
+        if self.weight < FONT_WEIGHT_MIN {
+            FONT_WEIGHT_MIN
+        } else if self.weight > FONT_WEIGHT_MAX {
+            FONT_WEIGHT_MAX
+        } else {
+            self.weight
+        }
+    }
+}
+
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
             font_size: 16.0,
             line_height: 20.0,
             max_width: None,
-            weight: 400,
+            weight: FONT_WEIGHT_DEFAULT,
             italic: false,
             family: None,
         }
@@ -78,7 +95,7 @@ impl TextCacheKey {
             font_size_tenths: quantize_tenths(style.font_size),
             line_height_tenths: quantize_tenths(style.line_height),
             max_width_tenths: style.max_width.map(quantize_tenths),
-            weight: style.weight,
+            weight: style.clamped_weight(),
             italic: style.italic,
             family: style.family.clone(),
         }
@@ -100,6 +117,7 @@ pub struct FontAtlas {
     font_system: FontSystem,
     swash_cache: SwashCache,
     atlas: Atlas,
+    color_atlas: Atlas,
     glyph_cache: HashMap<CacheKey, CachedGlyph>,
     text_cache: HashMap<TextCacheKey, ShapedText>,
     max_text_cache_entries: usize,
@@ -110,6 +128,8 @@ impl fmt::Debug for FontAtlas {
         f.debug_struct("FontAtlas")
             .field("atlas_id", &self.atlas.id())
             .field("atlas_size", &self.atlas.size())
+            .field("color_atlas_id", &self.color_atlas.id())
+            .field("color_atlas_size", &self.color_atlas.size())
             .field("glyph_count", &self.glyph_cache.len())
             .field("text_cache_count", &self.text_cache.len())
             .finish()
@@ -120,10 +140,12 @@ impl FontAtlas {
     /// Creates a font atlas backed by system fonts discovered by `cosmic-text`.
     pub fn new(atlas_width: u32, atlas_height: u32) -> Result<Self, Error2D> {
         let atlas = Atlas::new(atlas_width, atlas_height)?;
+        let color_atlas = Atlas::new(atlas_width, atlas_height)?;
         Ok(Self {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             atlas,
+            color_atlas,
             glyph_cache: HashMap::new(),
             text_cache: HashMap::new(),
             max_text_cache_entries: DEFAULT_TEXT_CACHE_MAX,
@@ -133,6 +155,7 @@ impl FontAtlas {
     /// Creates a font atlas with an empty font database for explicit font loading.
     pub fn new_empty(atlas_width: u32, atlas_height: u32) -> Result<Self, Error2D> {
         let atlas = Atlas::new(atlas_width, atlas_height)?;
+        let color_atlas = Atlas::new(atlas_width, atlas_height)?;
         let font_system = FontSystem::new_with_locale_and_db(
             "en-US".to_owned(),
             cosmic_text::fontdb::Database::new(),
@@ -141,6 +164,7 @@ impl FontAtlas {
             font_system,
             swash_cache: SwashCache::new(),
             atlas,
+            color_atlas,
             glyph_cache: HashMap::new(),
             text_cache: HashMap::new(),
             max_text_cache_entries: DEFAULT_TEXT_CACHE_MAX,
@@ -163,9 +187,22 @@ impl FontAtlas {
         &mut self.atlas
     }
 
-    /// Clears all cached glyphs and shaped runs and resets the backing atlas.
+    /// Returns the dedicated RGBA atlas holding color emoji and bitmap glyphs.
+    #[inline]
+    pub fn color_atlas(&self) -> &Atlas {
+        &self.color_atlas
+    }
+
+    /// Returns a mutable reference to the dedicated RGBA color glyph atlas.
+    #[inline]
+    pub fn color_atlas_mut(&mut self) -> &mut Atlas {
+        &mut self.color_atlas
+    }
+
+    /// Clears all cached glyphs and shaped runs and resets both backing atlases.
     pub fn reset_atlas(&mut self) {
         self.atlas.reset();
+        self.color_atlas.reset();
         self.glyph_cache.clear();
         self.text_cache.clear();
     }
@@ -223,7 +260,7 @@ impl FontAtlas {
         buffer.set_wrap(&mut self.font_system, wrap);
         buffer.set_size(&mut self.font_system, style.max_width, None);
 
-        let mut attrs = Attrs::new().weight(Weight(style.weight));
+        let mut attrs = Attrs::new().weight(Weight(style.clamped_weight()));
         if style.italic {
             attrs = attrs.style(Style::Italic);
         }
@@ -294,7 +331,10 @@ impl FontAtlas {
 
         let (rect, is_color) = match image.content {
             SwashContent::Mask => (self.atlas.insert_alpha(width, height, &image.data)?, false),
-            SwashContent::Color => (self.atlas.insert_rgba(width, height, &image.data)?, true),
+            SwashContent::Color => (
+                self.color_atlas.insert_rgba(width, height, &image.data)?,
+                true,
+            ),
             SwashContent::SubpixelMask => {
                 // Convert RGB subpixel coverage to grayscale alpha for resolution-independent compositing.
                 let alpha: Vec<u8> = image
@@ -358,5 +398,108 @@ fn quantize_tenths(value: f32) -> u32 {
         u32::MAX
     } else {
         scaled as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn text_style_numeric_weights_produce_distinct_cache_keys() {
+        let weights = [100u16, 200, 300, 400, 500, 600, 700, 800, 900];
+        let mut keys = HashSet::new();
+        for weight in weights {
+            let style = TextStyle {
+                weight,
+                ..TextStyle::default()
+            };
+            assert!(keys.insert(TextCacheKey::from_parts("Hello", &style)));
+        }
+        assert_eq!(keys.len(), weights.len());
+
+        // Out-of-range weights clamp to 100..=900 so cache keys stay bounded.
+        let low = TextStyle {
+            weight: 0,
+            ..TextStyle::default()
+        };
+        let min = TextStyle {
+            weight: 100,
+            ..TextStyle::default()
+        };
+        assert_eq!(
+            TextCacheKey::from_parts("Hello", &low),
+            TextCacheKey::from_parts("Hello", &min)
+        );
+
+        let high = TextStyle {
+            weight: 1200,
+            ..TextStyle::default()
+        };
+        let max = TextStyle {
+            weight: 900,
+            ..TextStyle::default()
+        };
+        assert_eq!(
+            TextCacheKey::from_parts("Hello", &high),
+            TextCacheKey::from_parts("Hello", &max)
+        );
+
+        // Italic and family also partition the text cache.
+        let italic = TextStyle {
+            italic: true,
+            ..TextStyle::default()
+        };
+        let named = TextStyle {
+            family: Some("Inter".to_owned()),
+            ..TextStyle::default()
+        };
+        assert_ne!(
+            TextCacheKey::from_parts("Hello", &TextStyle::default()),
+            TextCacheKey::from_parts("Hello", &italic)
+        );
+        assert_ne!(
+            TextCacheKey::from_parts("Hello", &TextStyle::default()),
+            TextCacheKey::from_parts("Hello", &named)
+        );
+    }
+
+    #[test]
+    fn color_atlas_stores_rgba_independently_and_resets_with_font_atlas() {
+        let mut fonts = FontAtlas::new_empty(32, 32).unwrap();
+        assert_ne!(fonts.atlas().id(), fonts.color_atlas().id());
+
+        fonts.atlas_mut().mark_clean();
+        fonts.color_atlas_mut().mark_clean();
+
+        // 2x2 RGBA bitmap with distinct color channels.
+        let emoji_rgba = [
+            255, 128, 0, 255, 0, 200, 255, 255, 10, 20, 30, 180, 240, 240, 10, 255,
+        ];
+        let rect = fonts
+            .color_atlas_mut()
+            .insert_rgba(2, 2, &emoji_rgba)
+            .unwrap();
+        assert_eq!(
+            rect,
+            AtlasRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2
+            }
+        );
+        assert!(!fonts.atlas().is_dirty());
+        assert!(fonts.color_atlas().is_dirty());
+
+        // First two pixels on row 0 preserve full RGBA bytes.
+        assert_eq!(&fonts.color_atlas().pixels()[0..8], &emoji_rgba[0..8]);
+
+        fonts.reset_atlas();
+        assert!(fonts.atlas().is_dirty());
+        assert!(fonts.color_atlas().is_dirty());
+        assert!(fonts.color_atlas().pixels().iter().all(|&b| b == 0));
     }
 }

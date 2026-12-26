@@ -2,6 +2,8 @@
 
 pub mod coords;
 pub mod error;
+pub mod ik;
+pub mod morphs;
 pub mod physics_bridge;
 pub mod pmx;
 pub mod shader;
@@ -15,6 +17,12 @@ pub use coords::{
     rh_euler_to_mmd, rh_pos_to_mmd, rh_quat_to_mmd, rh_size_to_mmd,
 };
 pub use error::MmdError;
+pub use ik::{MAX_IK_LOOPS, MmdAppendBone, MmdIkChain, MmdIkLink, MmdRigSolver};
+pub use morphs::{
+    MAX_GROUP_DEPTH, MmdBoneMorphOffset, MmdGroupMorphOffset, MmdMaterialMorphOffset,
+    MmdMaterialMorphOp, MmdMaterialOverride, MmdMorphData, MmdMorphEntry, MmdMorphEvaluator,
+    MmdMorphTable, MmdUvMorphOffset,
+};
 pub use physics_bridge::{MmdCollisionConfig, MmdPhysicsRig};
 pub use pmx::{
     LoadedPmx, MmdEdgeScales, MmdMaterial, MmdSphereMode, SdefVertex, from_pmx, load_pmx_bytes,

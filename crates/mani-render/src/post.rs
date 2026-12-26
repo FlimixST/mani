@@ -16,11 +16,13 @@ pub struct PostContext<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub input_view: &'a wgpu::TextureView,
     pub output_view: &'a wgpu::TextureView,
+    pub depth_view: Option<&'a wgpu::TextureView>,
     pub output_format: wgpu::TextureFormat,
     pub width: u32,
     pub height: u32,
     pub pipelines: &'a mut PipelineCache<RenderPipelineKey>,
     pub shaders: &'a ShaderRegistry,
+    pub transient: &'a mut TransientTexturePool,
 }
 
 impl fmt::Debug for PostContext<'_> {
@@ -128,8 +130,7 @@ impl PostProcessStack {
         self.effects.iter().filter(|e| e.enabled()).count()
     }
 
-    /// Executes all enabled effects in order, automatically allocating ping-pong targets
-    /// from `transient` only when two or more effects are active.
+    /// Executes all enabled effects in order without a depth attachment.
     #[allow(clippy::too_many_arguments)]
     pub fn execute(
         &mut self,
@@ -140,6 +141,40 @@ impl PostProcessStack {
         shaders: &ShaderRegistry,
         scene_input: &wgpu::TextureView,
         final_output: &wgpu::TextureView,
+        intermediate_format: wgpu::TextureFormat,
+        final_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        self.execute_with_depth(
+            ctx,
+            encoder,
+            transient,
+            pipelines,
+            shaders,
+            scene_input,
+            final_output,
+            None,
+            intermediate_format,
+            final_format,
+            width,
+            height,
+        )
+    }
+
+    /// Executes all enabled effects in order, automatically allocating ping-pong targets
+    /// from `transient` only when two or more effects are active.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_with_depth(
+        &mut self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        transient: &mut TransientTexturePool,
+        pipelines: &mut PipelineCache<RenderPipelineKey>,
+        shaders: &ShaderRegistry,
+        scene_input: &wgpu::TextureView,
+        final_output: &wgpu::TextureView,
+        depth_view: Option<&wgpu::TextureView>,
         intermediate_format: wgpu::TextureFormat,
         final_format: wgpu::TextureFormat,
         width: u32,
@@ -194,11 +229,13 @@ impl PostProcessStack {
                 encoder,
                 input_view,
                 output_view,
+                depth_view,
                 output_format,
                 width,
                 height,
                 pipelines,
                 shaders,
+                transient,
             };
             self.effects[step.effect_index].execute(&mut post_ctx)?;
         }

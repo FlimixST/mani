@@ -12,9 +12,19 @@ pub struct BuiltinShaders {
     pub post_agx: ShaderId,
     pub skinning: ShaderId,
     pub ibl_sky: ShaderId,
+    pub ibl_equirect: ShaderId,
     pub ibl_irradiance: ShaderId,
     pub ibl_prefilter: ShaderId,
     pub ibl_brdf_lut: ShaderId,
+    pub post_bloom_extract: ShaderId,
+    pub post_bloom_downsample: ShaderId,
+    pub post_bloom_upsample: ShaderId,
+    pub post_bloom_composite: ShaderId,
+    pub post_dof: ShaderId,
+    pub post_ssao: ShaderId,
+    pub post_chromatic_vignette: ShaderId,
+    pub post_fog: ShaderId,
+    pub particle_3d: ShaderId,
 }
 
 /// Registers all built-in 3D WGSL modules and shaders into `registry`.
@@ -35,9 +45,26 @@ pub fn register_builtin_3d_shaders(registry: &mut ShaderRegistry) -> BuiltinShad
         post_agx: registry.register_source("mani::post_agx", WGSL_POST_AGX),
         skinning: registry.register_source("mani::skinning", WGSL_SKINNING),
         ibl_sky: registry.register_source("mani::ibl_sky", WGSL_IBL_SKY),
+        ibl_equirect: registry.register_source("mani::ibl_equirect", WGSL_IBL_EQUIRECT),
         ibl_irradiance: registry.register_source("mani::ibl_irradiance", WGSL_IBL_IRRADIANCE),
         ibl_prefilter: registry.register_source("mani::ibl_prefilter", WGSL_IBL_PREFILTER),
         ibl_brdf_lut: registry.register_source("mani::ibl_brdf_lut", WGSL_IBL_BRDF_LUT),
+        post_bloom_extract: registry
+            .register_source("mani::post_bloom_extract", WGSL_POST_BLOOM_EXTRACT),
+        post_bloom_downsample: registry
+            .register_source("mani::post_bloom_downsample", WGSL_POST_BLOOM_DOWNSAMPLE),
+        post_bloom_upsample: registry
+            .register_source("mani::post_bloom_upsample", WGSL_POST_BLOOM_UPSAMPLE),
+        post_bloom_composite: registry
+            .register_source("mani::post_bloom_composite", WGSL_POST_BLOOM_COMPOSITE),
+        post_dof: registry.register_source("mani::post_dof", WGSL_POST_DOF),
+        post_ssao: registry.register_source("mani::post_ssao", WGSL_POST_SSAO),
+        post_chromatic_vignette: registry.register_source(
+            "mani::post_chromatic_vignette",
+            WGSL_POST_CHROMATIC_VIGNETTE,
+        ),
+        post_fog: registry.register_source("mani::post_fog", WGSL_POST_FOG),
+        particle_3d: registry.register_source("mani::particle_3d", WGSL_PARTICLE_3D),
     }
 }
 
@@ -855,6 +882,493 @@ fn fs_brdf_lut(in: FullscreenOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const WGSL_IBL_EQUIRECT: &str = r#"
+// #import "mani::fullscreen"
+
+const PI: f32 = 3.14159265359;
+
+struct FaceUniforms {
+    face: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    roughness: f32,
+    _pad3: f32,
+    _pad4: f32,
+    _pad5: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: FaceUniforms;
+@group(0) @binding(1) var equirect_tex: texture_2d<f32>;
+@group(0) @binding(2) var equirect_sampler: sampler;
+
+fn cubemap_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
+    let st = uv * 2.0 - vec2<f32>(1.0);
+    let x = st.x;
+    let y = -st.y;
+    switch (face) {
+        case 0u: { return normalize(vec3<f32>(1.0, y, -x)); }
+        case 1u: { return normalize(vec3<f32>(-1.0, y, x)); }
+        case 2u: { return normalize(vec3<f32>(x, 1.0, -y)); }
+        case 3u: { return normalize(vec3<f32>(x, -1.0, y)); }
+        case 4u: { return normalize(vec3<f32>(x, y, 1.0)); }
+        default: { return normalize(vec3<f32>(-x, y, -1.0)); }
+    }
+}
+
+@fragment
+fn fs_equirect_face(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let dir = cubemap_dir(params.face, in.uv);
+    let u = atan2(dir.z, dir.x) / (2.0 * PI) + 0.5;
+    let v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
+    let rgb = textureSampleLevel(equirect_tex, equirect_sampler, vec2<f32>(u, v), 0.0).rgb;
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
+
+pub const WGSL_POST_BLOOM_EXTRACT: &str = r#"
+// #import "mani::fullscreen"
+
+struct BloomUniforms {
+    threshold: f32,
+    knee: f32,
+    intensity: f32,
+    radius: f32,
+    inv_width: f32,
+    inv_height: f32,
+    _pad0: f32,
+    _pad1: f32,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var input_sampler: sampler;
+@group(0) @binding(2) var<uniform> params: BloomUniforms;
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let color = textureSample(input_tex, input_sampler, in.uv).rgb;
+    let brightness = max(color.r, max(color.g, color.b));
+    let knee = max(params.knee, 1e-4);
+    let soft = clamp(brightness - params.threshold + knee, 0.0, 2.0 * knee);
+    let soft_contrib = (soft * soft) / (4.0 * knee);
+    let contrib = max(soft_contrib, brightness - params.threshold);
+    let weight = contrib / max(brightness, 1e-4);
+    return vec4<f32>(max(color * weight, vec3<f32>(0.0)), 1.0);
+}
+"#;
+
+pub const WGSL_POST_BLOOM_DOWNSAMPLE: &str = r#"
+// #import "mani::fullscreen"
+
+struct BloomUniforms {
+    threshold: f32,
+    knee: f32,
+    intensity: f32,
+    radius: f32,
+    inv_width: f32,
+    inv_height: f32,
+    _pad0: f32,
+    _pad1: f32,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var input_sampler: sampler;
+@group(0) @binding(2) var<uniform> params: BloomUniforms;
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let half_pixel = vec2<f32>(params.inv_width, params.inv_height) * max(params.radius, 0.5);
+    var sum = textureSample(input_tex, input_sampler, in.uv).rgb * 4.0;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv - half_pixel).rgb;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + half_pixel).rgb;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(half_pixel.x, -half_pixel.y)).rgb;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(-half_pixel.x, half_pixel.y)).rgb;
+    return vec4<f32>(sum / 8.0, 1.0);
+}
+"#;
+
+pub const WGSL_POST_BLOOM_UPSAMPLE: &str = r#"
+// #import "mani::fullscreen"
+
+struct BloomUniforms {
+    threshold: f32,
+    knee: f32,
+    intensity: f32,
+    radius: f32,
+    inv_width: f32,
+    inv_height: f32,
+    _pad0: f32,
+    _pad1: f32,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var input_sampler: sampler;
+@group(0) @binding(2) var<uniform> params: BloomUniforms;
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let hp = vec2<f32>(params.inv_width, params.inv_height) * max(params.radius, 0.5);
+    var sum = textureSample(input_tex, input_sampler, in.uv + vec2<f32>(-hp.x * 2.0, 0.0)).rgb;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(-hp.x, hp.y)).rgb * 2.0;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(0.0, hp.y * 2.0)).rgb;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(hp.x, hp.y)).rgb * 2.0;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(hp.x * 2.0, 0.0)).rgb;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(hp.x, -hp.y)).rgb * 2.0;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(0.0, -hp.y * 2.0)).rgb;
+    sum = sum + textureSample(input_tex, input_sampler, in.uv + vec2<f32>(-hp.x, -hp.y)).rgb * 2.0;
+    return vec4<f32>(sum / 12.0, 1.0);
+}
+"#;
+
+pub const WGSL_POST_BLOOM_COMPOSITE: &str = r#"
+// #import "mani::fullscreen"
+
+struct BloomUniforms {
+    threshold: f32,
+    knee: f32,
+    intensity: f32,
+    radius: f32,
+    inv_width: f32,
+    inv_height: f32,
+    _pad0: f32,
+    _pad1: f32,
+};
+
+@group(0) @binding(0) var scene_tex: texture_2d<f32>;
+@group(0) @binding(1) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(2) var input_sampler: sampler;
+@group(0) @binding(3) var<uniform> params: BloomUniforms;
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let scene = textureSample(scene_tex, input_sampler, in.uv);
+    let bloom = textureSample(bloom_tex, input_sampler, in.uv).rgb;
+    return vec4<f32>(scene.rgb + bloom * max(params.intensity, 0.0), scene.a);
+}
+"#;
+
+pub const WGSL_POST_DOF: &str = r#"
+// #import "mani::fullscreen"
+
+struct DofUniforms {
+    focus_distance: f32,
+    focus_range: f32,
+    max_blur: f32,
+    near: f32,
+    far: f32,
+    inv_width: f32,
+    inv_height: f32,
+    has_depth: u32,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var input_sampler: sampler;
+@group(0) @binding(3) var<uniform> params: DofUniforms;
+
+fn linearize_depth(depth: f32, near: f32, far: f32) -> f32 {
+    let denom = max(far - depth * (far - near), 1e-4);
+    return (near * far) / denom;
+}
+
+fn sample_coc(uv: vec2<f32>) -> f32 {
+    if (params.has_depth != 0u) {
+        let dims = vec2<i32>(textureDimensions(depth_tex));
+        let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+        let raw_depth = textureLoad(depth_tex, coord, 0);
+        let linear_d = linearize_depth(raw_depth, max(params.near, 1e-4), max(params.far, 1.0));
+        return clamp(abs(linear_d - params.focus_distance) / max(params.focus_range, 1e-4), 0.0, 1.0);
+    }
+    let radial = length(uv - vec2<f32>(0.5)) * 2.0;
+    return smoothstep(0.25, 0.85, radial);
+}
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let center = textureSample(input_tex, input_sampler, in.uv);
+    let center_coc = sample_coc(in.uv);
+    let blur_px = center_coc * max(params.max_blur, 0.0);
+    if (blur_px <= 0.1) {
+        return center;
+    }
+
+    let texel = vec2<f32>(params.inv_width, params.inv_height);
+    let golden_angle = 2.39996323;
+    var accum = center.rgb;
+    var total_weight = 1.0;
+
+    for (var i: u32 = 1u; i <= 16u; i = i + 1u) {
+        let fi = f32(i);
+        let r = sqrt(fi / 16.0) * blur_px;
+        let angle = fi * golden_angle;
+        let offset = vec2<f32>(cos(angle), sin(angle)) * r * texel;
+        let tap_uv = clamp(in.uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
+        let tap_color = textureSample(input_tex, input_sampler, tap_uv).rgb;
+        let tap_coc = sample_coc(tap_uv);
+        let w = mix(0.25, 1.0, tap_coc);
+        accum = accum + tap_color * w;
+        total_weight = total_weight + w;
+    }
+
+    return vec4<f32>(accum / total_weight, center.a);
+}
+"#;
+
+pub const WGSL_POST_SSAO: &str = r#"
+// #import "mani::fullscreen"
+
+struct SsaoUniforms {
+    radius: f32,
+    bias: f32,
+    intensity: f32,
+    power: f32,
+    inv_width: f32,
+    inv_height: f32,
+    has_depth: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var input_sampler: sampler;
+@group(0) @binding(3) var<uniform> params: SsaoUniforms;
+
+fn load_depth_clamped(uv: vec2<f32>) -> f32 {
+    let dims = vec2<i32>(textureDimensions(depth_tex));
+    let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    return textureLoad(depth_tex, coord, 0);
+}
+
+fn interleaved_noise(pixel: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let color = textureSample(input_tex, input_sampler, in.uv);
+    if (params.has_depth == 0u) {
+        return color;
+    }
+
+    let center_d = load_depth_clamped(in.uv);
+    if (center_d >= 0.9999) {
+        return color;
+    }
+
+    let texel = vec2<f32>(params.inv_width, params.inv_height);
+    let dx = load_depth_clamped(in.uv + vec2<f32>(texel.x, 0.0)) - center_d;
+    let dy = load_depth_clamped(in.uv + vec2<f32>(0.0, texel.y)) - center_d;
+    let normal = normalize(vec3<f32>(-dx, -dy, max(texel.x, texel.y)));
+
+    let base_angle = interleaved_noise(in.pos.xy) * 6.2831853;
+    let radius_uv = texel * max(params.radius * 16.0, 1.0);
+    var occlusion = 0.0;
+
+    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+        let fi = (f32(i) + 0.5) / 16.0;
+        let angle = base_angle + fi * 12.5663706;
+        let offset = vec2<f32>(cos(angle), sin(angle)) * fi * radius_uv;
+        let sample_d = load_depth_clamped(in.uv + offset);
+        let diff = center_d - sample_d;
+        let range_check = smoothstep(0.0, 1.0, params.radius * 0.1 / max(abs(diff), 1e-5));
+        let hemi = max(dot(normal, normalize(vec3<f32>(offset, max(diff, 1e-4)))), 0.0);
+        if (diff > params.bias) {
+            occlusion = occlusion + range_check * hemi;
+        }
+    }
+
+    let ao_raw = clamp(1.0 - (occlusion / 16.0) * max(params.intensity, 0.0), 0.0, 1.0);
+    let ao = pow(ao_raw, max(params.power, 0.01));
+    return vec4<f32>(color.rgb * ao, color.a);
+}
+"#;
+
+pub const WGSL_POST_CHROMATIC_VIGNETTE: &str = r#"
+// #import "mani::fullscreen"
+
+struct ChromaticVignetteUniforms {
+    chromatic_aberration: f32,
+    vignette_intensity: f32,
+    vignette_smoothness: f32,
+    saturation: f32,
+    contrast: f32,
+    brightness: f32,
+    exposure: f32,
+    _pad: f32,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var input_sampler: sampler;
+@group(0) @binding(2) var<uniform> params: ChromaticVignetteUniforms;
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let centered = in.uv - vec2<f32>(0.5);
+    let dist = length(centered);
+    let dir = select(vec2<f32>(0.0), centered / dist, dist > 1e-5);
+    let ca_offset = dir * dist * params.chromatic_aberration;
+
+    let r = textureSample(input_tex, input_sampler, clamp(in.uv + ca_offset, vec2<f32>(0.0), vec2<f32>(1.0))).r;
+    let g_sample = textureSample(input_tex, input_sampler, in.uv);
+    let b = textureSample(input_tex, input_sampler, clamp(in.uv - ca_offset, vec2<f32>(0.0), vec2<f32>(1.0))).b;
+
+    var color = vec3<f32>(r, g_sample.g, b) * max(params.exposure, 0.0);
+    color = color + vec3<f32>(params.brightness);
+    color = (color - vec3<f32>(0.5)) * params.contrast + vec3<f32>(0.5);
+
+    let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    color = mix(vec3<f32>(luma), color, params.saturation);
+
+    if (params.vignette_intensity > 0.0) {
+        let smooth_w = max(params.vignette_smoothness, 1e-3);
+        let vig = smoothstep(0.5 - smooth_w * 0.5, 0.5 + smooth_w * 0.5, dist);
+        color = color * (1.0 - vig * clamp(params.vignette_intensity, 0.0, 1.0));
+    }
+
+    return vec4<f32>(max(color, vec3<f32>(0.0)), g_sample.a);
+}
+"#;
+
+pub const WGSL_POST_FOG: &str = r#"
+// #import "mani::fullscreen"
+
+struct FogUniforms {
+    color: vec4<f32>,
+    start: f32,
+    end: f32,
+    density: f32,
+    near: f32,
+    far: f32,
+    _pad0: f32,
+    mode: u32,
+    has_depth: u32,
+};
+
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var input_sampler: sampler;
+@group(0) @binding(3) var<uniform> params: FogUniforms;
+
+fn linearize_depth(depth: f32, near: f32, far: f32) -> f32 {
+    let denom = max(far - depth * (far - near), 1e-4);
+    return (near * far) / denom;
+}
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let scene = textureSample(input_tex, input_sampler, in.uv);
+    var dist = 0.0;
+    if (params.has_depth != 0u) {
+        let dims = vec2<i32>(textureDimensions(depth_tex));
+        let coord = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+        let raw_depth = textureLoad(depth_tex, coord, 0);
+        if (raw_depth >= 0.99999) {
+            return scene;
+        }
+        dist = linearize_depth(raw_depth, max(params.near, 1e-4), max(params.far, 1.0));
+    } else {
+        dist = mix(params.start, params.end, clamp(1.0 - in.uv.y, 0.0, 1.0));
+    }
+
+    var factor = 0.0;
+    switch (params.mode) {
+        case 0u: {
+            let span = max(params.end - params.start, 1e-4);
+            factor = clamp((dist - params.start) / span, 0.0, 1.0);
+        }
+        case 1u: {
+            factor = 1.0 - exp(-max(params.density, 0.0) * dist);
+        }
+        default: {
+            let d = max(params.density, 0.0) * dist;
+            factor = 1.0 - exp(-(d * d));
+        }
+    }
+
+    let out_rgb = mix(scene.rgb, params.color.rgb, clamp(factor, 0.0, 1.0));
+    return vec4<f32>(out_rgb, scene.a);
+}
+"#;
+
+pub const WGSL_PARTICLE_3D: &str = r#"
+struct ParticleUniforms {
+    view_proj: mat4x4<f32>,
+    camera_right: vec4<f32>,
+    camera_up: vec4<f32>,
+    shape_flags: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> params: ParticleUniforms;
+
+struct ParticleInstanceIn {
+    @location(0) position: vec3<f32>,
+    @location(1) size: f32,
+    @location(2) color: vec4<f32>,
+};
+
+struct ParticleOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: ParticleInstanceIn) -> ParticleOut {
+    var corner = vec2<f32>(-0.5, -0.5);
+    switch (vid) {
+        case 0u: { corner = vec2<f32>(-0.5, -0.5); }
+        case 1u: { corner = vec2<f32>(0.5, -0.5); }
+        case 2u: { corner = vec2<f32>(0.5, 0.5); }
+        case 3u: { corner = vec2<f32>(-0.5, -0.5); }
+        case 4u: { corner = vec2<f32>(0.5, 0.5); }
+        default: { corner = vec2<f32>(-0.5, 0.5); }
+    }
+
+    let world = inst.position
+        + params.camera_right.xyz * (corner.x * inst.size)
+        + params.camera_up.xyz * (corner.y * inst.size);
+
+    var out: ParticleOut;
+    out.clip_pos = params.view_proj * vec4<f32>(world, 1.0);
+    out.local_uv = corner;
+    out.color = inst.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: ParticleOut) -> @location(0) vec4<f32> {
+    let p = in.local_uv;
+    let r = length(p);
+    var mask = 1.0;
+
+    switch (params.shape_flags.x) {
+        case 0u: {
+            mask = 1.0 - smoothstep(0.45, 0.5, r);
+        }
+        case 1u: {
+            mask = exp(-r * r * 12.0) * (1.0 - smoothstep(0.4, 0.5, r));
+        }
+        case 2u: {
+            mask = 1.0;
+        }
+        case 3u: {
+            mask = 1.0 - smoothstep(0.05, 0.1, abs(r - 0.38));
+        }
+        default: {
+            let angle = atan2(p.y, p.x);
+            let lobe = 0.28 + 0.18 * cos(5.0 * angle);
+            mask = 1.0 - smoothstep(lobe - 0.04, lobe + 0.04, r);
+        }
+    }
+
+    let alpha = in.color.a * mask;
+    if (alpha <= 0.001) {
+        discard;
+    }
+    return vec4<f32>(in.color.rgb, alpha);
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,9 +1386,23 @@ mod tests {
             ("mani::post_agx", ids.post_agx, 2),
             ("mani::skinning", ids.skinning, 1),
             ("mani::ibl_sky", ids.ibl_sky, 2),
+            ("mani::ibl_equirect", ids.ibl_equirect, 2),
             ("mani::ibl_irradiance", ids.ibl_irradiance, 2),
             ("mani::ibl_prefilter", ids.ibl_prefilter, 2),
             ("mani::ibl_brdf_lut", ids.ibl_brdf_lut, 2),
+            ("mani::post_bloom_extract", ids.post_bloom_extract, 2),
+            ("mani::post_bloom_downsample", ids.post_bloom_downsample, 2),
+            ("mani::post_bloom_upsample", ids.post_bloom_upsample, 2),
+            ("mani::post_bloom_composite", ids.post_bloom_composite, 2),
+            ("mani::post_dof", ids.post_dof, 2),
+            ("mani::post_ssao", ids.post_ssao, 2),
+            (
+                "mani::post_chromatic_vignette",
+                ids.post_chromatic_vignette,
+                2,
+            ),
+            ("mani::post_fog", ids.post_fog, 2),
+            ("mani::particle_3d", ids.particle_3d, 2),
         ];
 
         for (name, id, expected_entry_points) in all {
