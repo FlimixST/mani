@@ -24,19 +24,18 @@ license = "MIT"
 [workspace.dependencies]
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
-cosmic-text = "0.14"
 glam = { version = "0.30", features = ["bytemuck"] }
 gltf = { version = "1", features = ["KHR_materials_unlit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga", "hdr"] }
 kira = "0.10"
 log = "0.4"
 naga = { version = "24", features = ["wgsl-in"] }
+parley = "0.14"
 pollster = "0.4"
 rapier3d = "0.23"
 raw-window-handle = "0.6"
 resvg = "0.45"
 rmmd = { git = "https://github.com/FlimixST/rmmd.git" }
-rustybuzz = "0.20"
 swash = "0.2"
 thiserror = "2"
 wgpu = "24"

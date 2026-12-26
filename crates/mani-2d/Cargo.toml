@@ -11,13 +11,12 @@ workspace = true
 
 [dependencies]
 bytemuck.workspace = true
-cosmic-text.workspace = true
 glam.workspace = true
 mani-core.workspace = true
 mani-gpu.workspace = true
 mani-shader.workspace = true
+parley.workspace = true
 resvg.workspace = true
-rustybuzz.workspace = true
 swash.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
