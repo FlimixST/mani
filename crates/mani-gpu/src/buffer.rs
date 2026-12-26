@@ -162,6 +162,16 @@ impl FrameUniformRing {
     pub const fn alignment(&self) -> u64 {
         self.alignment
     }
+
+    /// Returns a `BufferBinding` sized to one alignment slot for dynamic-offset bind groups.
+    #[inline]
+    pub fn dynamic_binding(&self, slot_size: u64) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset: 0,
+            size: std::num::NonZeroU64::new(slot_size.max(1)),
+        })
+    }
 }
 
 fn create_uniform_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {

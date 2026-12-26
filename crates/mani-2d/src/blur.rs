@@ -282,6 +282,7 @@ fn record_blur_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mani_gpu::GpuConfig;
 
     #[test]
     fn kawase_shaders_validate_via_shader_registry() {
@@ -291,5 +292,60 @@ mod tests {
         let up = shaders.compile(blur.up_shader_id(), &[]).unwrap();
         assert_eq!(down.reflection.entry_points.len(), 2);
         assert_eq!(up.reflection.entry_points.len(), 2);
+    }
+
+    #[test]
+    fn kawase_apply_multi_pass_validates_dynamic_offsets_on_gpu() {
+        let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
+            return;
+        };
+        let mut shaders = ShaderRegistry::new();
+        let blur = KawaseBlur::new(&mut shaders).unwrap();
+        let mut fullscreen = FullscreenPass::new(&ctx);
+        let mut pool = TransientTexturePool::default();
+        pool.begin_frame();
+        fullscreen.begin_frame();
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let desc = wgpu::TextureDescriptor {
+            label: Some("kawase_test_tex"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        let src_tex = ctx.device().create_texture(&desc);
+        let dst_tex = ctx.device().create_texture(&desc);
+        let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kawase_test_enc"),
+            });
+        blur.apply(
+            &ctx,
+            &mut encoder,
+            &shaders,
+            &mut fullscreen,
+            &mut pool,
+            &src_view,
+            (64, 64),
+            &dst_view,
+            format,
+            3,
+            1.0,
+        )
+        .unwrap();
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+        ctx.device().poll(wgpu::Maintain::Wait);
     }
 }

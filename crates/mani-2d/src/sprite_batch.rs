@@ -257,7 +257,7 @@ impl SpriteBatch {
         });
 
         let uniform_ring = FrameUniformRing::new(ctx, INITIAL_UNIFORM_RING_BYTES);
-        let camera_bind_group = create_camera_bg(device, &camera_layout, uniform_ring.buffer());
+        let camera_bind_group = create_camera_bg(device, &camera_layout, &uniform_ring);
 
         let instance_buffer = DynamicBuffer::new(
             ctx,
@@ -347,11 +347,8 @@ impl SpriteBatch {
         };
         let camera_uniform_offset = self.uniform_ring.push(&camera_uniform)?;
         if self.uniform_ring.flush(ctx) {
-            self.camera_bind_group = create_camera_bg(
-                ctx.device(),
-                &self.camera_layout,
-                self.uniform_ring.buffer(),
-            );
+            self.camera_bind_group =
+                create_camera_bg(ctx.device(), &self.camera_layout, &self.uniform_ring);
         }
 
         let pipeline = self.get_or_create_pipeline(ctx, shaders, target_format, blend)?;
@@ -582,14 +579,14 @@ fn ensure_sprite_bind_group(
 fn create_camera_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
+    ring: &FrameUniformRing,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("mani_2d_sprite_camera_bg"),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
-            resource: buffer.as_entire_binding(),
+            resource: ring.dynamic_binding(ring.alignment()),
         }],
     })
 }

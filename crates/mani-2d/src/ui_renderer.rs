@@ -318,10 +318,9 @@ impl UiRenderer {
             });
 
         let uniform_ring = FrameUniformRing::new(ctx, INITIAL_UNIFORM_RING_BYTES);
-        let view_bind_group =
-            create_dynamic_uniform_bg(device, &view_layout, uniform_ring.buffer());
+        let view_bind_group = create_dynamic_uniform_bg(device, &view_layout, &uniform_ring);
         let custom_uniform_bind_group =
-            create_dynamic_uniform_bg(device, &custom_uniform_layout, uniform_ring.buffer());
+            create_dynamic_uniform_bg(device, &custom_uniform_layout, &uniform_ring);
 
         let quad_buffer = DynamicBuffer::new(
             ctx,
@@ -522,15 +521,12 @@ impl UiRenderer {
         }
 
         if self.uniform_ring.flush(ctx) {
-            self.view_bind_group = create_dynamic_uniform_bg(
-                ctx.device(),
-                &self.view_layout,
-                self.uniform_ring.buffer(),
-            );
+            self.view_bind_group =
+                create_dynamic_uniform_bg(ctx.device(), &self.view_layout, &self.uniform_ring);
             self.custom_uniform_bind_group = create_dynamic_uniform_bg(
                 ctx.device(),
                 &self.custom_uniform_layout,
-                self.uniform_ring.buffer(),
+                &self.uniform_ring,
             );
         }
 
@@ -709,14 +705,14 @@ impl UiRenderer {
 fn create_dynamic_uniform_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
+    ring: &FrameUniformRing,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("mani_2d_ui_uniform_bg"),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
-            resource: buffer.as_entire_binding(),
+            resource: ring.dynamic_binding(ring.alignment()),
         }],
     })
 }

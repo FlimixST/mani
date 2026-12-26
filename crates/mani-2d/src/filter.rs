@@ -108,8 +108,7 @@ impl FullscreenPass {
         });
 
         let uniform_ring = FrameUniformRing::new(ctx, INITIAL_UNIFORM_RING_BYTES);
-        let uniform_bind_group =
-            create_uniform_bind_group(device, &uniform_layout, uniform_ring.buffer());
+        let uniform_bind_group = create_uniform_bind_group(device, &uniform_layout, &uniform_ring);
 
         Self {
             uniform_layout,
@@ -139,11 +138,8 @@ impl FullscreenPass {
     /// Uploads staged uniform bytes to the GPU and refreshes the bind group if the buffer grew.
     pub fn flush_uniforms(&mut self, ctx: &GpuContext) {
         if self.uniform_ring.flush(ctx) {
-            self.uniform_bind_group = create_uniform_bind_group(
-                ctx.device(),
-                &self.uniform_layout,
-                self.uniform_ring.buffer(),
-            );
+            self.uniform_bind_group =
+                create_uniform_bind_group(ctx.device(), &self.uniform_layout, &self.uniform_ring);
         }
     }
 
@@ -250,14 +246,14 @@ impl FullscreenPass {
 fn create_uniform_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffer: &wgpu::Buffer,
+    ring: &FrameUniformRing,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("mani_2d_fullscreen_uniform_bg"),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
-            resource: buffer.as_entire_binding(),
+            resource: ring.dynamic_binding(ring.alignment()),
         }],
     })
 }
