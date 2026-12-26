@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::Vec2;
 use mani_core::{DirtyTracker, Version};
+use mani_gpu::{GpuContext, GpuTexture, TextureId};
 
 use crate::error::Error2D;
 
@@ -377,6 +378,163 @@ fn checked_rgba_len(width: u32, height: u32) -> Result<usize, Error2D> {
         .ok_or(Error2D::InvalidDimensions { width, height })
 }
 
+/// GPU-backed RGBA8 texture synchronized incrementally from a CPU [`Atlas`].
+#[derive(Debug)]
+pub struct GpuAtlas {
+    atlas_id: Option<AtlasId>,
+    version: Version,
+    texture: GpuTexture,
+    label: String,
+}
+
+impl GpuAtlas {
+    /// Creates a GPU atlas initialized with a 1x1 white fallback texture.
+    pub fn new(ctx: &GpuContext, label: impl Into<String>) -> Self {
+        let label = label.into();
+        let raw = create_atlas_texture(ctx.device(), 1, 1, &label);
+        ctx.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &raw,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        Self {
+            atlas_id: None,
+            version: Version::INITIAL,
+            texture: GpuTexture::from_texture(raw),
+            label,
+        }
+    }
+
+    /// Uploads the dirty row band of `atlas`, or recreates the GPU texture when ID or size changes.
+    ///
+    /// Returns `true` when texture data was uploaded and `false` when already in sync.
+    pub fn sync(&mut self, ctx: &GpuContext, atlas: &mut Atlas) -> bool {
+        let size = atlas.size();
+        let needs_recreate = self.atlas_id != Some(atlas.id()) || self.texture.size() != size;
+
+        if needs_recreate {
+            let raw = create_atlas_texture(ctx.device(), size.0, size.1, &self.label);
+            upload_atlas_rows(ctx.queue(), &raw, size.0, 0, size.1, atlas.pixels());
+            self.texture = GpuTexture::from_texture(raw);
+            self.atlas_id = Some(atlas.id());
+            self.version = atlas.version();
+            atlas.mark_clean();
+            return true;
+        }
+
+        if !atlas.needs_sync(self.version) {
+            return false;
+        }
+
+        if let Some(band) = atlas.dirty_band() {
+            let row_count = band.row_count();
+            if row_count > 0
+                && let Some(raw) = self.texture.raw_texture()
+            {
+                let bytes = atlas.band_bytes(band);
+                upload_atlas_rows(ctx.queue(), raw, size.0, band.y_min, row_count, bytes);
+            }
+        }
+        self.version = atlas.version();
+        atlas.mark_clean();
+        true
+    }
+
+    #[inline]
+    pub fn texture(&self) -> &GpuTexture {
+        &self.texture
+    }
+
+    #[inline]
+    pub const fn texture_id(&self) -> TextureId {
+        self.texture.id()
+    }
+
+    #[inline]
+    pub fn view(&self) -> &wgpu::TextureView {
+        self.texture.view()
+    }
+
+    #[inline]
+    pub const fn size(&self) -> (u32, u32) {
+        self.texture.size()
+    }
+
+    #[inline]
+    pub const fn version(&self) -> Version {
+        self.version
+    }
+}
+
+fn create_atlas_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn upload_atlas_rows(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    y_min: u32,
+    row_count: u32,
+    bytes: &[u8],
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: 0,
+                y: y_min,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.saturating_mul(4)),
+            rows_per_image: Some(row_count),
+        },
+        wgpu::Extent3d {
+            width,
+            height: row_count,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +593,34 @@ mod tests {
         let a = Atlas::new(16, 16).unwrap();
         let b = Atlas::new(16, 16).unwrap();
         assert!(b.id().raw() > a.id().raw());
+    }
+
+    #[test]
+    fn gpu_atlas_sync_recreates_on_new_atlas_and_tracks_dirty_updates() {
+        let Ok(ctx) = GpuContext::new_headless(mani_gpu::GpuConfig::default()) else {
+            return;
+        };
+
+        let mut gpu_atlas = GpuAtlas::new(&ctx, "test_gpu_atlas");
+        let fallback_id = gpu_atlas.texture_id();
+        assert_eq!(gpu_atlas.size(), (1, 1));
+
+        let mut atlas_a = Atlas::new(16, 16).unwrap();
+        assert!(gpu_atlas.sync(&ctx, &mut atlas_a));
+        let id_a = gpu_atlas.texture_id();
+        assert_ne!(id_a, fallback_id);
+        assert_eq!(gpu_atlas.size(), (16, 16));
+        assert!(!gpu_atlas.sync(&ctx, &mut atlas_a));
+
+        // Partial dirty-band upload keeps the same TextureId.
+        let block = vec![255u8; 4 * 4 * 4];
+        atlas_a.insert_rgba(4, 4, &block).unwrap();
+        assert!(gpu_atlas.sync(&ctx, &mut atlas_a));
+        assert_eq!(gpu_atlas.texture_id(), id_a);
+
+        // Switching to a different AtlasId recreates the GPU texture with a fresh TextureId.
+        let mut atlas_b = Atlas::new(16, 16).unwrap();
+        assert!(gpu_atlas.sync(&ctx, &mut atlas_b));
+        assert_ne!(gpu_atlas.texture_id(), id_a);
     }
 }

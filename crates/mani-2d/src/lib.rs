@@ -8,7 +8,7 @@ pub mod sprite_batch;
 pub mod svg;
 pub mod ui_renderer;
 
-pub use atlas::{Atlas, AtlasId, AtlasRect, DirtyBand};
+pub use atlas::{Atlas, AtlasId, AtlasRect, DirtyBand, GpuAtlas};
 pub use blur::{KawaseBlur, WGSL_KAWASE_DOWN, WGSL_KAWASE_UP};
 pub use draw_list::{
     ClipRect, DrawListId, RoundedRectDesc, UiDrawCommand, UiDrawList, UiQuad, UiQuadKind,

@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::error::CoreError;
-use crate::image::{ImageData, decode_file};
+use crate::image::{ImageData, decode_file_resized};
 
 pub const DEFAULT_WORKERS: usize = 4;
 pub const MIN_WORKERS: usize = 1;
@@ -101,6 +101,7 @@ impl AsyncImageLoaderConfig {
 struct PendingRequest {
     key: ImageLoadKey,
     path: PathBuf,
+    max_dim: Option<u32>,
 }
 
 struct LoaderState {
@@ -191,6 +192,17 @@ impl AsyncImageLoader {
     /// Queues an off-thread decode for `path` unless `key` is already in flight or the queue is full.
     #[must_use]
     pub fn request(&self, key: ImageLoadKey, path: PathBuf) -> LoadSubmitStatus {
+        self.request_resized(key, path, None)
+    }
+
+    /// Queues an off-thread decode for `path`, scaling down to fit within `max_dim` on the worker thread.
+    #[must_use]
+    pub fn request_resized(
+        &self,
+        key: ImageLoadKey,
+        path: PathBuf,
+        max_dim: Option<u32>,
+    ) -> LoadSubmitStatus {
         let mut state = lock_state(&self.shared.state);
         if state.shutting_down {
             return LoadSubmitStatus::ShuttingDown;
@@ -203,7 +215,9 @@ impl AsyncImageLoader {
         }
 
         state.in_flight.insert(key);
-        state.pending.push_back(PendingRequest { key, path });
+        state
+            .pending
+            .push_back(PendingRequest { key, path, max_dim });
         self.shared.work_available.notify_one();
         LoadSubmitStatus::Queued
     }
@@ -270,7 +284,7 @@ fn worker_loop(shared: &SharedLoader) {
             continue;
         };
 
-        let result = decode_file(&request.path);
+        let result = decode_file_resized(&request.path, request.max_dim);
 
         let wake = {
             let mut state = lock_state(&shared.state);
@@ -432,6 +446,35 @@ mod tests {
             loader.request(ImageLoadKey::new(4), PathBuf::from("four.png")),
             LoadSubmitStatus::ShuttingDown
         );
+    }
+
+    #[test]
+    fn resizes_image_off_thread_when_max_dim_is_set() {
+        let dir = std::env::temp_dir().join("mani_async_loader_tests");
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let path = dir.join(format!("resize_{}.png", std::process::id()));
+        let img = image::RgbaImage::from_pixel(16, 8, image::Rgba([20, 40, 60, 255]));
+        assert!(img.save(&path).is_ok());
+
+        let loader = AsyncImageLoader::new(AsyncImageLoaderConfig {
+            workers: 1,
+            queue_capacity: 8,
+            completed_capacity: 8,
+        });
+        assert_eq!(
+            loader.request_resized(ImageLoadKey::new(9), path.clone(), Some(4)),
+            LoadSubmitStatus::Queued
+        );
+
+        let mut results = Vec::new();
+        wait_for_completed(&loader, 1, &mut results);
+        assert_eq!(results.len(), 1);
+        match &results[0].result {
+            Ok(data) => assert_eq!((data.width, data.height), (4, 2)),
+            Err(err) => panic!("expected resized image, got error: {err}"),
+        }
+
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

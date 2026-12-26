@@ -151,6 +151,21 @@ impl GpuTexture {
         Self::from_image(ctx, &img, color_space, false, label)
     }
 
+    /// Wraps an owned `wgpu::Texture` and creates its default view.
+    pub fn from_texture(texture: wgpu::Texture) -> Self {
+        let size = texture.size();
+        let format = texture.format();
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            id: TextureId::next(),
+            _texture: Some(texture),
+            view,
+            width: size.width,
+            height: size.height,
+            format,
+        }
+    }
+
     /// Wraps an externally owned texture view (for example, a Linux DMA-BUF / PipeWire import).
     pub fn from_external_view(
         view: wgpu::TextureView,
@@ -176,6 +191,12 @@ impl GpuTexture {
     #[inline]
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+
+    /// Returns the underlying owned texture, or `None` for externally wrapped views.
+    #[inline]
+    pub fn raw_texture(&self) -> Option<&wgpu::Texture> {
+        self._texture.as_ref()
     }
 
     #[inline]

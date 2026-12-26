@@ -41,14 +41,39 @@ impl ImageData {
 }
 
 pub fn decode_memory(bytes: &[u8]) -> Result<ImageData, CoreError> {
-    let img = image::load_from_memory(bytes)?.to_rgba8();
-    let (width, height) = img.dimensions();
-    ImageData::from_rgba(width, height, img.into_raw())
+    decode_memory_resized(bytes, None)
+}
+
+/// Decodes an image from memory and proportionally scales it down when `max_dim` is exceeded.
+pub fn decode_memory_resized(bytes: &[u8], max_dim: Option<u32>) -> Result<ImageData, CoreError> {
+    let img = image::load_from_memory(bytes)?;
+    let (width, height) = (img.width(), img.height());
+    let img = if let Some(limit) = max_dim {
+        let (target_w, target_h) = fit_dimensions(width, height, limit)?;
+        if (target_w, target_h) != (width, height) {
+            img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        }
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (out_w, out_h) = rgba.dimensions();
+    ImageData::from_rgba(out_w, out_h, rgba.into_raw())
 }
 
 pub fn decode_file(path: impl AsRef<Path>) -> Result<ImageData, CoreError> {
+    decode_file_resized(path, None)
+}
+
+/// Reads and decodes an image from disk, proportionally scaling down when `max_dim` is exceeded.
+pub fn decode_file_resized(
+    path: impl AsRef<Path>,
+    max_dim: Option<u32>,
+) -> Result<ImageData, CoreError> {
     let bytes = std::fs::read(path)?;
-    decode_memory(&bytes)
+    decode_memory_resized(&bytes, max_dim)
 }
 
 /// Scales dimensions proportionally to fit within `max_dim`, returning `None` if zero.

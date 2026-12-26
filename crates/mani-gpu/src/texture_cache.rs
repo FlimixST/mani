@@ -156,8 +156,22 @@ where
         }
 
         let texture = GpuTexture::from_image(ctx, image, color_space, generate_mips, None)?;
+        Ok(self.insert_texture(key, texture, color_space, generate_mips))
+    }
+
+    /// Stores a pre-built [`GpuTexture`] under `key`, evicting least-recently-used entries to
+    /// stay within the entry count and byte budgets.
+    pub fn insert_texture(
+        &mut self,
+        key: K,
+        texture: GpuTexture,
+        color_space: ColorSpace,
+        has_mips: bool,
+    ) -> TextureId {
         let texture_id = texture.id();
-        let entry_bytes = estimate_rgba8_bytes(image.width, image.height, generate_mips);
+        let (width, height) = texture.size();
+        let bytes_per_pixel = texture.format().block_copy_size(None).unwrap_or(4) as usize;
+        let entry_bytes = estimate_texture_bytes(width, height, bytes_per_pixel, has_mips);
 
         if self.index_by_key.contains_key(&key) {
             let _ = self.remove(&key);
@@ -176,7 +190,7 @@ where
         let entry = CacheEntry {
             texture,
             color_space,
-            has_mips: generate_mips,
+            has_mips,
             byte_size: entry_bytes,
         };
         let slot = self.alloc_node(LruNode {
@@ -189,7 +203,7 @@ where
         self.push_front(slot);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
 
-        Ok(texture_id)
+        texture_id
     }
 
     /// Removes and returns the cached texture for `key`, if present.
@@ -334,18 +348,21 @@ where
     }
 }
 
-fn estimate_rgba8_bytes(width: u32, height: u32, generate_mips: bool) -> usize {
+fn estimate_texture_bytes(
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    has_mips: bool,
+) -> usize {
     let mut w = width.max(1);
     let mut h = height.max(1);
     let mut total: usize = 0;
-    let mip_levels = if generate_mips {
-        w.max(h).ilog2() + 1
-    } else {
-        1
-    };
+    let mip_levels = if has_mips { w.max(h).ilog2() + 1 } else { 1 };
 
     for _ in 0..mip_levels {
-        let level_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let level_bytes = (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(bytes_per_pixel);
         total = total.saturating_add(level_bytes);
         w = (w / 2).max(1);
         h = (h / 2).max(1);
@@ -380,9 +397,9 @@ mod tests {
 
     #[test]
     fn estimate_rgba8_bytes_accounts_for_mip_chain() {
-        assert_eq!(estimate_rgba8_bytes(4, 4, false), 64);
-        assert_eq!(estimate_rgba8_bytes(4, 4, true), 64 + 16 + 4);
-        assert_eq!(estimate_rgba8_bytes(1, 1, true), 4);
+        assert_eq!(estimate_texture_bytes(4, 4, 4, false), 64);
+        assert_eq!(estimate_texture_bytes(4, 4, 4, true), 64 + 16 + 4);
+        assert_eq!(estimate_texture_bytes(1, 1, 4, true), 4);
     }
 
     #[test]
@@ -502,5 +519,39 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.byte_size(), 128);
         assert!(cache.contains_key("large"));
+    }
+
+    #[test]
+    fn insert_texture_stores_prebuilt_texture_and_evicts_lru() {
+        let Some(ctx) = headless_context() else {
+            return;
+        };
+
+        let mut cache: TextureCache<String> = TextureCache::new(1, 1024);
+        let Ok(tex_a) = GpuTexture::solid_1x1(&ctx, [1, 2, 3, 255], ColorSpace::Srgb, None) else {
+            panic!("solid_1x1 failed");
+        };
+        let Ok(tex_b) = GpuTexture::solid_1x1(&ctx, [4, 5, 6, 255], ColorSpace::Linear, None)
+        else {
+            panic!("solid_1x1 failed");
+        };
+        let id_a = tex_a.id();
+        let id_b = tex_b.id();
+
+        assert_eq!(
+            cache.insert_texture("a".to_owned(), tex_a, ColorSpace::Srgb, false),
+            id_a
+        );
+        assert_eq!(cache.color_space("a"), Some(ColorSpace::Srgb));
+        assert_eq!(cache.has_mips("a"), Some(false));
+        assert_eq!(cache.byte_size(), 4);
+
+        assert_eq!(
+            cache.insert_texture("b".to_owned(), tex_b, ColorSpace::Linear, false),
+            id_b
+        );
+        assert!(!cache.contains_key("a"));
+        assert_eq!(cache.get_id("b"), Some(id_b));
+        assert_eq!(cache.color_space("b"), Some(ColorSpace::Linear));
     }
 }
