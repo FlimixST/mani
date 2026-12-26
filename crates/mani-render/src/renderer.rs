@@ -593,7 +593,7 @@ impl Renderer3D {
             depth_format: Some(wgpu::TextureFormat::Depth32Float),
             msaa: MsaaSamples::Off,
             blend: BlendMode::Opaque,
-            cull_mode: Some(wgpu::Face::Front),
+            cull_mode: Some(wgpu::Face::Back),
         };
         let shadow_bgl = &self.shadow_bgl;
         let shadow_shader = self.shaders.shadow;
@@ -621,7 +621,7 @@ impl Renderer3D {
                         },
                         fragment: None,
                         primitive: wgpu::PrimitiveState {
-                            cull_mode: Some(wgpu::Face::Front),
+                            cull_mode: Some(wgpu::Face::Back),
                             ..Default::default()
                         },
                         depth_stencil: Some(wgpu::DepthStencilState {
@@ -630,8 +630,8 @@ impl Renderer3D {
                             depth_compare: wgpu::CompareFunction::LessEqual,
                             stencil: wgpu::StencilState::default(),
                             bias: wgpu::DepthBiasState {
-                                constant: 2,
-                                slope_scale: 2.0,
+                                constant: 1,
+                                slope_scale: 1.0,
                                 clamp: 0.0,
                             },
                         }),

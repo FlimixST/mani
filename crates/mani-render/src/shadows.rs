@@ -27,7 +27,7 @@ impl Default for CascadeConfig {
             shadow_distance: 120.0,
             lambda: 0.75,
             depth_padding: 50.0,
-            bias: 0.0015,
+            bias: 0.0002,
         }
     }
 }

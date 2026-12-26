@@ -241,7 +241,12 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     return out;
 }
 
-fn sample_csm_shadow(world_pos: vec3<f32>, view_depth: f32) -> f32 {
+fn sample_csm_shadow(
+    world_pos: vec3<f32>,
+    geo_normal: vec3<f32>,
+    sun_dir: vec3<f32>,
+    view_depth: f32,
+) -> f32 {
     var cascade_idx: i32 = 2;
     if (view_depth < frame.cascade_splits.x) {
         cascade_idx = 0;
@@ -249,7 +254,15 @@ fn sample_csm_shadow(world_pos: vec3<f32>, view_depth: f32) -> f32 {
         cascade_idx = 1;
     }
 
-    let light_clip = frame.cascade_view_proj[cascade_idx] * vec4<f32>(world_pos, 1.0);
+    let tex_size = vec2<f32>(textureDimensions(shadow_map));
+    let cascade_vp = frame.cascade_view_proj[cascade_idx];
+    // Orthographic cascade row 0 has Euclidean length 1 / radius.
+    let inv_radius = max(length(vec3<f32>(cascade_vp[0].x, cascade_vp[1].x, cascade_vp[2].x)), 1e-6);
+    let texel_world = 2.0 / (inv_radius * max(tex_size.x, 1.0));
+    let ndotl = clamp(dot(geo_normal, sun_dir), 0.0, 1.0);
+    let biased_pos = world_pos + geo_normal * (texel_world * mix(1.5, 0.5, ndotl));
+
+    let light_clip = cascade_vp * vec4<f32>(biased_pos, 1.0);
     let ndc = light_clip.xyz / max(light_clip.w, 1e-6);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z - frame.sun_color.w;
@@ -258,7 +271,6 @@ fn sample_csm_shadow(world_pos: vec3<f32>, view_depth: f32) -> f32 {
         return 1.0;
     }
 
-    let tex_size = vec2<f32>(textureDimensions(shadow_map));
     let texel = vec2<f32>(1.0) / max(tex_size, vec2<f32>(1.0));
     var visibility = 0.0;
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
@@ -292,10 +304,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         discard;
     }
 
-    var n = normalize(in.world_normal);
+    var geo_n = normalize(in.world_normal);
     if (!front_facing) {
-        n = -n;
+        geo_n = -geo_n;
     }
+    var n = geo_n;
     if ((flags & 2u) != 0u) {
         let t = normalize(in.world_tangent.xyz);
         let b = cross(n, t) * in.world_tangent.w;
@@ -318,7 +331,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
     let sun_dir = normalize(frame.sun_dir_intensity.xyz);
-    let shadow = sample_csm_shadow(in.world_pos, in.view_depth);
+    let shadow = sample_csm_shadow(in.world_pos, geo_n, sun_dir, in.view_depth);
     let sun_radiance = frame.sun_color.rgb * frame.sun_dir_intensity.w * shadow;
     var lo = eval_direct_pbr(n, v, sun_dir, base.rgb, metallic, roughness, sun_radiance);
 
