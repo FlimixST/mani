@@ -11,6 +11,7 @@ pub struct GpuConfig {
     pub required_features: wgpu::Features,
     pub required_limits: wgpu::Limits,
     pub backends: wgpu::Backends,
+    pub memory_hints: wgpu::MemoryHints,
 }
 
 impl Default for GpuConfig {
@@ -20,6 +21,7 @@ impl Default for GpuConfig {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
             backends: wgpu::Backends::PRIMARY,
+            memory_hints: wgpu::MemoryHints::Performance,
         }
     }
 }
@@ -176,7 +178,7 @@ fn request_device(
         required_features: config.required_features,
         required_limits: config.required_limits.clone(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        memory_hints: wgpu::MemoryHints::Performance,
+        memory_hints: config.memory_hints.clone(),
         trace: wgpu::Trace::Off,
     }))?;
     Ok((device, queue))
@@ -274,7 +276,7 @@ fn try_request_vulkan_dmabuf(
         required_features: config.required_features,
         required_limits: config.required_limits.clone(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        memory_hints: wgpu::MemoryHints::Performance,
+        memory_hints: config.memory_hints.clone(),
         trace: wgpu::Trace::Off,
     };
 
