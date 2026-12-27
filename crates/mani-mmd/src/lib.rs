@@ -20,6 +20,7 @@ pub use myth::{
 };
 pub use player::{MMD_FPS, MmdClip, MmdPlayer, load_vpd_bytes, load_vpd_file};
 pub use shader::{
-    MmdToonMaterial, MmdToonUniforms, SHADER_MMD_TOON, WGSL_MMD_TOON_BODY,
+    MmdEdgeMaterial, MmdEdgeUniforms, MmdToonMaterial, MmdToonUniforms, SHADER_MMD_EDGE,
+    SHADER_MMD_TOON, WGSL_MMD_EDGE_BODY, WGSL_MMD_TOON_BODY, WGSL_MMD_TOON_DEPTH,
     generate_shared_toon_rgba,
 };

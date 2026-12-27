@@ -10,7 +10,7 @@ use mmd_anim_physics_bullet::{
 use mmd_anim_runtime::{AnimationClip, BoneIndex, ClipFrameBounds, PhysicsMode, RuntimeInstance};
 
 use crate::error::MmdError;
-use crate::model::MmdModel;
+use crate::model::{MMD_TO_METERS, MmdMaterialOverride, MmdModel};
 
 /// Standard MMD VMD keyframe rate in frames per second.
 pub const MMD_FPS: f32 = 30.0;
@@ -357,6 +357,122 @@ impl MmdPlayer {
                 }
             }
         }
+    }
+
+    /// Evaluates active PMX material morphs (multiply pass followed by add pass) into `out`.
+    pub fn evaluate_material_morphs(&self, model: &MmdModel, out: &mut Vec<MmdMaterialOverride>) {
+        let base_materials = model.materials();
+        out.clear();
+        out.extend(
+            base_materials
+                .iter()
+                .map(MmdMaterialOverride::from_material),
+        );
+
+        let weights = self.runtime.morph_weights();
+        let morphs = &model.parsed().morphs;
+
+        // Pass 1: multiply material morphs (PMX operation == "multiply").
+        for (morph, &weight) in morphs.iter().zip(weights.iter()) {
+            if weight.abs() <= 1e-6 || morph.material_offsets.is_empty() {
+                continue;
+            }
+            for offset in &morph.material_offsets {
+                if offset.operation != "multiply" {
+                    continue;
+                }
+                apply_material_morph_multiply(out, offset, weight);
+            }
+        }
+
+        // Pass 2: additive material morphs (PMX operation == "add").
+        for (morph, &weight) in morphs.iter().zip(weights.iter()) {
+            if weight.abs() <= 1e-6 || morph.material_offsets.is_empty() {
+                continue;
+            }
+            for offset in &morph.material_offsets {
+                if offset.operation == "multiply" {
+                    continue;
+                }
+                apply_material_morph_add(out, offset, weight);
+            }
+        }
+
+        for ov in out.iter_mut() {
+            ov.diffuse[3] = ov.diffuse[3].clamp(0.0, 1.0);
+            ov.edge_color[3] = ov.edge_color[3].clamp(0.0, 1.0);
+            ov.edge_size_meters = ov.edge_size_meters.max(0.0);
+            ov.specular_power = ov.specular_power.max(0.0);
+        }
+    }
+}
+
+fn lerp_factor(offset: f32, weight: f32) -> f32 {
+    1.0 + (offset - 1.0) * weight
+}
+
+fn apply_material_morph_multiply(
+    out: &mut [MmdMaterialOverride],
+    offset: &mmd_anim_format::pmx::PmxParsedMaterialMorphOffset,
+    weight: f32,
+) {
+    let apply_one = |ov: &mut MmdMaterialOverride| {
+        for i in 0..4 {
+            ov.diffuse[i] *= lerp_factor(offset.diffuse[i], weight);
+            ov.edge_color[i] *= lerp_factor(offset.edge_color[i], weight);
+            ov.tex_tint[i] *= lerp_factor(offset.texture_factor[i], weight);
+            ov.sphere_tint[i] *= lerp_factor(offset.sphere_texture_factor[i], weight);
+            ov.toon_tint[i] *= lerp_factor(offset.toon_texture_factor[i], weight);
+        }
+        for i in 0..3 {
+            ov.specular[i] *= lerp_factor(offset.specular[i], weight);
+            ov.ambient[i] *= lerp_factor(offset.ambient[i], weight);
+        }
+        ov.specular_power *= lerp_factor(offset.specular_power, weight);
+        ov.edge_size_meters *= lerp_factor(offset.edge_size, weight);
+    };
+
+    if offset.material_index < 0 {
+        for ov in out.iter_mut() {
+            apply_one(ov);
+        }
+    } else if let Ok(idx) = usize::try_from(offset.material_index)
+        && let Some(ov) = out.get_mut(idx)
+    {
+        apply_one(ov);
+    }
+}
+
+fn apply_material_morph_add(
+    out: &mut [MmdMaterialOverride],
+    offset: &mmd_anim_format::pmx::PmxParsedMaterialMorphOffset,
+    weight: f32,
+) {
+    let edge_delta = offset.edge_size * MMD_TO_METERS * 0.02 * weight;
+    let apply_one = |ov: &mut MmdMaterialOverride| {
+        for i in 0..4 {
+            ov.diffuse[i] += offset.diffuse[i] * weight;
+            ov.edge_color[i] += offset.edge_color[i] * weight;
+            ov.tex_add_tint[i] += offset.texture_factor[i] * weight;
+            ov.sphere_add_tint[i] += offset.sphere_texture_factor[i] * weight;
+            ov.toon_add_tint[i] += offset.toon_texture_factor[i] * weight;
+        }
+        for i in 0..3 {
+            ov.specular[i] += offset.specular[i] * weight;
+            ov.ambient[i] += offset.ambient[i] * weight;
+        }
+        ov.specular_power += offset.specular_power * weight;
+        ov.edge_size_meters += edge_delta;
+    };
+
+    if offset.material_index < 0 {
+        for ov in out.iter_mut() {
+            apply_one(ov);
+        }
+    } else if let Ok(idx) = usize::try_from(offset.material_index)
+        && let Some(ov) = out.get_mut(idx)
+    {
+        apply_one(ov);
     }
 }
 

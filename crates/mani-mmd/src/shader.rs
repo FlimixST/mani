@@ -21,6 +21,130 @@ use crate::model::{MmdMaterial, MmdMaterialOverride, MmdSphereMode};
 /// Shader template name registered with `myth_render` for MMD toon shading.
 pub const SHADER_MMD_TOON: &str = "mani::mmd_toon";
 
+/// Shader template name registered with `myth_render` for MMD inverted-hull outlines.
+pub const SHADER_MMD_EDGE: &str = "mani::mmd_edge";
+
+/// WGSL material body for `myth_render` (`ShaderTemplateMode::MaterialBody`) rendering
+/// PMX inverted-hull edge outlines (`Side::Back`).
+pub const WGSL_MMD_EDGE_BODY: &str = r#"
+$$ if USE_GPU_SCENE is defined
+{$ include 'modules/gpu_scene_transform' $}
+$$ endif
+
+{$ include 'modules/geometry/morphing' $}
+{$ include 'modules/geometry/skinning' $}
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    if (len_sq > 1e-12) {
+        return v * inverseSqrt(len_sq);
+    }
+    return fallback;
+}
+
+@vertex
+$$ if USE_GPU_SCENE is defined
+fn vs_main(
+    in: VertexInput,
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> VertexOutput {
+$$ else
+fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+$$ endif
+    var out: VertexOutput;
+    var local_position = vec3<f32>(in.position.xyz);
+
+    $$ if HAS_NORMAL
+    var local_normal = vec3<f32>(in.normal.xyz);
+    $$ else
+    var local_normal = vec3<f32>(0.0, 1.0, 0.0);
+    $$ endif
+
+    $$ if HAS_MORPH_TARGETS
+        let morphed = apply_morph_targets(
+            vertex_index,
+            local_position,
+            $$ if HAS_MORPH_NORMALS and HAS_NORMAL
+            local_normal,
+            $$ endif
+        );
+        local_position = morphed.position;
+        $$ if HAS_MORPH_NORMALS and HAS_NORMAL
+        local_normal = morphed.normal;
+        $$ endif
+    $$ endif
+
+    var local_pos = vec4<f32>(local_position, 1.0);
+
+    $$ if HAS_SKINNING and SUPPORT_SKINNING
+        let skinned = compute_skinned_vertex(
+            local_pos,
+            $$ if HAS_NORMAL
+            local_normal,
+            $$ endif
+            vec4<u32>(in.joints),
+            in.weights,
+        );
+        local_pos = skinned.position;
+        $$ if HAS_NORMAL
+        local_normal = skinned.normal;
+        $$ endif
+    $$ endif
+
+    $$ if USE_GPU_SCENE is defined
+    let gpu_scene_visible = st_gpu_scene_visible_instances[instance_index];
+    let gpu_scene_slot = gpu_scene_visible.slot;
+    let model_world_matrix = st_gpu_scene_instances[gpu_scene_slot].world_matrix;
+        $$ if HAS_NORMAL
+    let model_normal_matrix = gpu_scene_normal_matrix_from_inverse(
+        st_gpu_scene_instances[gpu_scene_slot].world_matrix_inverse,
+    );
+        $$ endif
+    $$ else
+    let model_world_matrix = u_model.world_matrix;
+        $$ if HAS_NORMAL
+    let model_normal_matrix = u_model.normal_matrix;
+        $$ endif
+    $$ endif
+
+    var world_pos = model_world_matrix * local_pos;
+    $$ if HAS_NORMAL
+    let world_normal = safe_normalize(model_normal_matrix * local_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let edge_width = max(u_material.edge_params.x, 0.0);
+    world_pos = vec4<f32>(world_pos.xyz + world_normal * edge_width, world_pos.w);
+    $$ endif
+
+    $$ if IN_TRANSPARENT_PASS is defined
+        out.position = u_render_state.unjittered_view_projection * world_pos;
+    $$ else
+        out.position = u_render_state.view_projection * world_pos;
+    $$ endif
+    out.world_position = world_pos.xyz / world_pos.w;
+
+    $$ if HAS_COLOR
+        out.color = in.color;
+    $$ endif
+    $$ if HAS_UV
+        out.uv = in.uv;
+    $$ endif
+    $$ if HAS_NORMAL
+        out.geometry_normal = local_normal;
+        out.normal = world_normal;
+    $$ endif
+
+    return out;
+}
+
+@fragment
+fn fs_main(varyings: VertexOutput) -> FragmentOutput {
+    if (u_material.edge_params.x <= 0.0 || u_material.edge_color.a < 0.01) {
+        discard;
+    }
+    return pack_fragment_output(max(u_material.edge_color, vec4<f32>(0.0)));
+}
+"#;
+
 /// WGSL material body for `myth_render` (`ShaderTemplateMode::MaterialBody`).
 ///
 /// Consumes the standard `myth` geometry prelude (`VertexInput`, `VertexOutput`,
@@ -1241,6 +1365,247 @@ impl RenderableMaterialTrait for MmdToonMaterial {
                 );
             }
         }
+    }
+
+    fn uniform_buffer(&self) -> BufferRef {
+        self.uniforms.handle()
+    }
+
+    fn with_uniform_bytes(&self, f: &mut dyn FnMut(&[u8])) {
+        f(self.uniforms.read().as_bytes());
+    }
+
+    fn canonical_binding_stamp(&self) -> Option<CanonicalMaterialBindingStamp> {
+        Some(CanonicalMaterialBindingStamp {
+            topology_epoch: self.version(),
+            uniform: self.uniforms.stamp(),
+        })
+    }
+}
+
+/// GPU uniform block for [`MmdEdgeMaterial`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct MmdEdgeUniforms {
+    pub edge_color: [f32; 4],
+    /// `(edge_size_meters, 0.0, 0.0, 0.0)`.
+    pub edge_params: [f32; 4],
+}
+
+const _: () = assert!(size_of::<MmdEdgeUniforms>() == 32);
+
+impl Default for MmdEdgeUniforms {
+    fn default() -> Self {
+        Self {
+            edge_color: [0.0, 0.0, 0.0, 1.0],
+            edge_params: [0.0; 4],
+        }
+    }
+}
+
+impl GpuData for MmdEdgeUniforms {
+    fn as_bytes(&self) -> &[u8] {
+        bytemuck::bytes_of(self)
+    }
+
+    fn byte_size(&self) -> usize {
+        size_of::<Self>()
+    }
+}
+
+impl WgslStruct for MmdEdgeUniforms {
+    fn wgsl_struct_def(struct_name: &str) -> String {
+        format!(
+            "struct {struct_name} {{\n\
+             \tedge_color: vec4<f32>,\n\
+             \tedge_params: vec4<f32>,\n\
+             }};"
+        )
+    }
+}
+
+/// PMX inverted-hull outline material implementing [`RenderableMaterialTrait`] for `myth_render`.
+#[derive(Debug)]
+pub struct MmdEdgeMaterial {
+    publication: MaterialPublicationGate,
+    version: AtomicU64,
+    uniforms: CpuBuffer<MmdEdgeUniforms>,
+    settings: RwLock<MaterialSettings>,
+}
+
+impl Default for MmdEdgeMaterial {
+    fn default() -> Self {
+        Self::new([0.0, 0.0, 0.0, 1.0], 0.0)
+    }
+}
+
+impl Clone for MmdEdgeMaterial {
+    fn clone(&self) -> Self {
+        let _read = self.publication.read();
+        let uniforms = self.uniforms.clone();
+        let settings = *self.read_settings();
+        Self {
+            publication: MaterialPublicationGate::new(),
+            version: AtomicU64::new(0),
+            uniforms,
+            settings: RwLock::new(settings),
+        }
+    }
+}
+
+impl MmdEdgeMaterial {
+    /// Creates an inverted-hull outline material with `edge_color` and extrusion width in meters.
+    #[must_use]
+    pub fn new(edge_color: [f32; 4], edge_size_meters: f32) -> Self {
+        let is_transparent = edge_color[3] < 0.999;
+        let settings = MaterialSettings {
+            alpha_mode: if is_transparent {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
+            depth_write: !is_transparent,
+            side: Side::Back,
+            ..MaterialSettings::default()
+        };
+        let uniforms = MmdEdgeUniforms {
+            edge_color,
+            edge_params: [edge_size_meters.max(0.0), 0.0, 0.0, 0.0],
+        };
+        Self {
+            publication: MaterialPublicationGate::new(),
+            version: AtomicU64::new(0),
+            uniforms: CpuBuffer::new(
+                uniforms,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                Some("MmdEdgeUniforms"),
+            ),
+            settings: RwLock::new(settings),
+        }
+    }
+
+    /// Creates an outline material from parsed PMX material metadata.
+    #[must_use]
+    pub fn from_pmx_material(mat: &MmdMaterial) -> Self {
+        let size = if mat.draw_edge && mat.edge_size_meters > 0.0 && mat.edge_color[3] > 0.0 {
+            mat.edge_size_meters
+        } else {
+            0.0
+        };
+        Self::new(mat.edge_color, size)
+    }
+
+    /// Updates edge color and width in meters from an evaluated morph or manual override.
+    pub fn set_edge(&self, edge_color: [f32; 4], edge_size_meters: f32) {
+        let clamped_color = [
+            edge_color[0].max(0.0),
+            edge_color[1].max(0.0),
+            edge_color[2].max(0.0),
+            edge_color[3].clamp(0.0, 1.0),
+        ];
+        let clamped_size = if edge_size_meters.is_finite() {
+            edge_size_meters.max(0.0)
+        } else {
+            0.0
+        };
+        let publication = self.publication.write();
+        {
+            let mut u = self.uniforms.write_checked();
+            u.edge_color = clamped_color;
+            u.edge_params[0] = clamped_size;
+        }
+        let is_transparent = clamped_color[3] < 0.999;
+        let next_alpha = if is_transparent {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        };
+        let next_depth_write = !is_transparent;
+        let changed = {
+            let mut settings = self.write_settings();
+            let changed =
+                settings.alpha_mode != next_alpha || settings.depth_write != next_depth_write;
+            settings.alpha_mode = next_alpha;
+            settings.depth_write = next_depth_write;
+            changed
+        };
+        if changed {
+            publication.publish_epoch(&self.version);
+        }
+    }
+
+    fn read_settings(&self) -> std::sync::RwLockReadGuard<'_, MaterialSettings> {
+        self.settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_settings(&self) -> std::sync::RwLockWriteGuard<'_, MaterialSettings> {
+        self.settings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl From<MmdEdgeMaterial> for Material {
+    fn from(value: MmdEdgeMaterial) -> Self {
+        Material::new_custom(value)
+    }
+}
+
+impl MaterialTrait for MmdEdgeMaterial {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl RenderableMaterialTrait for MmdEdgeMaterial {
+    fn shader_name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(SHADER_MMD_EDGE)
+    }
+
+    fn shader_template(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(WGSL_MMD_EDGE_BODY))
+    }
+
+    fn shader_template_mode(&self) -> ShaderTemplateMode {
+        ShaderTemplateMode::MaterialBody
+    }
+
+    fn supports_extracted_rendering(&self) -> bool {
+        true
+    }
+
+    fn publication_gate(&self) -> &MaterialPublicationGate {
+        &self.publication
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn shader_defines(&self) -> ShaderDefines {
+        let mut defines = ShaderDefines::new();
+        self.read_settings().generate_shader_defines(&mut defines);
+        defines
+    }
+
+    fn settings(&self) -> MaterialSettings {
+        *self.read_settings()
+    }
+
+    fn visit_textures(&self, _visitor: &mut dyn FnMut(&TextureSource)) {}
+
+    fn define_bindings<'a>(&'a self, builder: &mut ResourceBuilder<'a>) {
+        builder.add_uniform(
+            "material",
+            &self.uniforms,
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        );
     }
 
     fn uniform_buffer(&self) -> BufferRef {
