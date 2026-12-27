@@ -22,6 +22,8 @@ pub struct MmdMythGeometry {
     pub geometry: Geometry,
     pub submeshes: Vec<MmdMythSubmesh>,
     pub materials: Vec<MmdToonMaterial>,
+    /// PMX morph indices packed into `geometry`'s GPU morph position storage buffer, in target order.
+    pub vertex_morph_indices: Vec<usize>,
     pub scale: f32,
     base_positions: Vec<[f32; 3]>,
     indices: Vec<u32>,
@@ -32,6 +34,17 @@ impl MmdMythGeometry {
     /// buffers and slicing the index buffer to this submesh's triangles.
     #[must_use]
     pub fn submesh_geometry(&self, submesh_index: usize) -> Option<Geometry> {
+        self.submesh_geometry_with_morphs(submesh_index, false)
+    }
+
+    /// Builds a [`Geometry`] view for one PMX material group, optionally sharing the GPU
+    /// position morph target buffer from [`Self::geometry`].
+    #[must_use]
+    pub fn submesh_geometry_with_morphs(
+        &self,
+        submesh_index: usize,
+        attach_morphs: bool,
+    ) -> Option<Geometry> {
         let submesh = self.submeshes.get(submesh_index)?;
         let start = submesh.index_range.start as usize;
         let end = submesh.index_range.end as usize;
@@ -42,6 +55,9 @@ impl MmdMythGeometry {
         }
         // myth_render draws indexed meshes from 0..index_count rather than Geometry::draw_range.
         geom.set_indices_u32(index_slice);
+        if attach_morphs && self.geometry.has_morph_targets() {
+            geom.share_morph_positions_from(&self.geometry);
+        }
         geom.topology = self.geometry.topology;
         geom.bounding_box = self.geometry.bounding_box;
         geom.bounding_sphere = self.geometry.bounding_sphere;
@@ -273,10 +289,57 @@ impl MmdModel {
         );
         geometry.set_indices_u32(&indices);
 
+        let vertex_morph_indices: Vec<usize> = self
+            .parsed()
+            .morphs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.vertex_offsets.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        if !vertex_morph_indices.is_empty() && vertex_count > 0 {
+            let target_count = u32::try_from(vertex_morph_indices.len()).map_err(|_| {
+                MmdError::InvalidGeometry("vertex morph target count overflow".to_owned())
+            })?;
+            let vert_count_u32 = u32::try_from(vertex_count)
+                .map_err(|_| MmdError::InvalidGeometry("vertex count exceeds u32".to_owned()))?;
+            let total_floats = vertex_morph_indices
+                .len()
+                .checked_mul(vertex_count)
+                .and_then(|n| n.checked_mul(3))
+                .ok_or_else(|| {
+                    MmdError::InvalidGeometry("GPU morph storage size overflow".to_owned())
+                })?;
+            let mut morph_positions = vec![0.0f32; total_floats];
+            for (target_idx, &morph_idx) in vertex_morph_indices.iter().enumerate() {
+                let target_base = target_idx * vertex_count * 3;
+                for offset in &self.parsed().morphs[morph_idx].vertex_offsets {
+                    let v = offset.vertex_index as usize;
+                    if v < vertex_count {
+                        let dst = target_base + v * 3;
+                        let delta = pmx_position_to_myth(offset.position, scale);
+                        morph_positions[dst] += delta[0];
+                        morph_positions[dst + 1] += delta[1];
+                        morph_positions[dst + 2] += delta[2];
+                    }
+                }
+            }
+            geometry
+                .set_morph_storage_data(
+                    target_count,
+                    vert_count_u32,
+                    Some(morph_positions),
+                    None,
+                    None,
+                )
+                .map_err(|msg| MmdError::InvalidGeometry(msg.to_owned()))?;
+        }
+
         Ok(MmdMythGeometry {
             geometry,
             submeshes,
             materials,
+            vertex_morph_indices,
             scale,
             base_positions: positions,
             indices,

@@ -348,8 +348,8 @@ pub struct Geometry {
     #[doc(hidden)]
     pub morph_tangent_buffer: Option<BufferRef>,
 
-    /// Morph Target data (kept on CPU side to support uploading)
-    morph_position_data: Option<Vec<f32>>,
+    /// Morph Target data (kept on CPU side to support uploading; Arc-shared across submeshes)
+    morph_position_data: Option<Arc<[f32]>>,
     morph_normal_data: Option<Vec<f32>>,
     morph_tangent_data: Option<Vec<f32>>,
 
@@ -452,7 +452,7 @@ impl Geometry {
         self.morph_position_buffer = buffer(&positions, "MorphPositionStorage");
         self.morph_normal_buffer = buffer(&normals, "MorphNormalStorage");
         self.morph_tangent_buffer = buffer(&tangents, "MorphTangentStorage");
-        self.morph_position_data = positions;
+        self.morph_position_data = positions.map(Arc::from);
         self.morph_normal_data = normals;
         self.morph_tangent_data = tangents;
         self.morph_target_count = target_count;
@@ -460,6 +460,17 @@ impl Geometry {
         self.data_version = self.data_version.wrapping_add(1);
         self.recompute_shader_defines();
         Ok(())
+    }
+
+    /// Shares compiled GPU position morph storage (`BufferRef` + `Arc<[f32]>`) from `src`
+    /// without duplicating CPU or GPU memory across submesh views.
+    pub fn share_morph_positions_from(&mut self, src: &Self) {
+        self.morph_position_buffer = src.morph_position_buffer.clone();
+        self.morph_position_data = src.morph_position_data.clone();
+        self.morph_target_count = src.morph_target_count;
+        self.morph_vertex_count = src.morph_vertex_count;
+        self.data_version = self.data_version.wrapping_add(1);
+        self.recompute_shader_defines();
     }
 
     #[must_use]
@@ -636,7 +647,7 @@ impl Geometry {
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 Some("MorphPositionStorage"),
             ));
-            self.morph_position_data = Some(position_data);
+            self.morph_position_data = Some(Arc::from(position_data));
         }
 
         // Build normal storage buffer (if available)
@@ -696,7 +707,7 @@ impl Geometry {
     pub fn morph_position_bytes(&self) -> Option<&[u8]> {
         self.morph_position_data
             .as_ref()
-            .map(|d| bytemuck::cast_slice(d.as_slice()))
+            .map(|d| bytemuck::cast_slice(d.as_ref()))
     }
 
     /// Gets the byte slice of morph normal data
