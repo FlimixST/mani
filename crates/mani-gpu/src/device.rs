@@ -41,9 +41,9 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn new_headless(config: GpuConfig) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: config.backends,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         Self::from_instance(instance, None, config)
     }
@@ -59,7 +59,7 @@ impl GpuContext {
             compatible_surface,
             force_fallback_adapter: false,
         }))
-        .ok_or(GpuError::AdapterNotFound)?;
+        .map_err(|_| GpuError::AdapterNotFound)?;
 
         let mut effective_config = config;
         let adapter_alignment = adapter.limits().min_uniform_buffer_offset_alignment;
@@ -171,15 +171,14 @@ fn request_device(
         return Ok(pair);
     }
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("mani_device"),
-            required_features: config.required_features,
-            required_limits: config.required_limits.clone(),
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("mani_device"),
+        required_features: config.required_features,
+        required_limits: config.required_limits.clone(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))?;
     Ok((device, queue))
 }
 
@@ -202,83 +201,83 @@ fn try_request_vulkan_dmabuf(
     // SAFETY: We only inspect the underlying Vulkan hal adapter and create a compatible
     // Vulkan device with the same enabled extensions wgpu expects, destroying it on failure.
     let hal_open = unsafe {
-        adapter.as_hal::<Vulkan, _, _>(|hal_adapter| {
-            let hal_adapter = hal_adapter?;
-            let raw_instance = hal_adapter.shared_instance().raw_instance();
-            let raw_phys = hal_adapter.raw_physical_device();
+        let hal_adapter = adapter.as_hal::<Vulkan>()?;
+        let raw_instance = hal_adapter.shared_instance().raw_instance();
+        let raw_phys = hal_adapter.raw_physical_device();
 
-            let available = raw_instance
-                .enumerate_device_extension_properties(raw_phys)
-                .ok()?;
-            let has_ext = |target: &CStr| {
-                available
-                    .iter()
-                    .any(|prop| CStr::from_ptr(prop.extension_name.as_ptr()) == target)
-            };
-            if !required_exts.iter().all(|ext| has_ext(ext)) {
-                return None;
-            }
-
-            let queue_families = raw_instance.get_physical_device_queue_family_properties(raw_phys);
-            let family_index = queue_families
+        let available = raw_instance
+            .enumerate_device_extension_properties(raw_phys)
+            .ok()?;
+        let has_ext = |target: &CStr| {
+            available
                 .iter()
-                .position(|props| {
-                    props
-                        .queue_flags
-                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-                        && props.queue_count > 0
-                })
-                .and_then(|idx| u32::try_from(idx).ok())?;
+                .any(|prop| CStr::from_ptr(prop.extension_name.as_ptr()) == target)
+        };
+        if !required_exts.iter().all(|ext| has_ext(ext)) {
+            return None;
+        }
 
-            let mut enabled_exts = hal_adapter.required_device_extensions(config.required_features);
-            for ext in required_exts {
-                if !enabled_exts.contains(ext) {
-                    enabled_exts.push(ext);
-                }
+        let queue_families = raw_instance.get_physical_device_queue_family_properties(raw_phys);
+        let family_index = queue_families
+            .iter()
+            .position(|props| {
+                props
+                    .queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                    && props.queue_count > 0
+            })
+            .and_then(|idx| u32::try_from(idx).ok())?;
+
+        let mut enabled_exts = hal_adapter.required_device_extensions(config.required_features);
+        for ext in required_exts {
+            if !enabled_exts.contains(ext) {
+                enabled_exts.push(ext);
             }
-            let ext_ptrs: Vec<*const c_char> =
-                enabled_exts.iter().map(|ext| ext.as_ptr()).collect();
+        }
+        let ext_ptrs: Vec<*const c_char> = enabled_exts.iter().map(|ext| ext.as_ptr()).collect();
 
-            let mut features =
-                hal_adapter.physical_device_features(&enabled_exts, config.required_features);
-            let priorities = [1.0f32];
-            let queue_info = vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(family_index)
-                .queue_priorities(&priorities);
-            let create_info = vk::DeviceCreateInfo::default()
-                .queue_create_infos(std::slice::from_ref(&queue_info))
-                .enabled_extension_names(&ext_ptrs);
-            let create_info = features.add_to_device_create(create_info);
+        let mut features =
+            hal_adapter.physical_device_features(&enabled_exts, config.required_features);
+        let priorities = [1.0f32];
+        let queue_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family_index)
+            .queue_priorities(&priorities);
+        let create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&queue_info))
+            .enabled_extension_names(&ext_ptrs);
+        let create_info = features.add_to_device_create(create_info);
 
-            let raw_device = raw_instance
-                .create_device(raw_phys, &create_info, None)
-                .ok()?;
+        let raw_device = raw_instance
+            .create_device(raw_phys, &create_info, None)
+            .ok()?;
 
-            match hal_adapter.device_from_raw(
-                raw_device.clone(),
-                None,
-                &enabled_exts,
-                config.required_features,
-                &wgpu::MemoryHints::Performance,
-                family_index,
-                0,
-            ) {
-                Ok(open) => Some(open),
-                Err(_) => {
-                    raw_device.destroy_device(None);
-                    None
-                }
+        match hal_adapter.device_from_raw(
+            raw_device.clone(),
+            None,
+            &enabled_exts,
+            config.required_features,
+            &config.required_limits,
+            &wgpu::MemoryHints::Performance,
+            family_index,
+            0,
+        ) {
+            Ok(open) => Some(open),
+            Err(_) => {
+                raw_device.destroy_device(None);
+                None
             }
-        })
+        }
     }?;
 
     let desc = wgpu::DeviceDescriptor {
         label: Some("mani_vulkan_dmabuf_device"),
         required_features: config.required_features,
         required_limits: config.required_limits.clone(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
     };
 
     // SAFETY: `hal_open` was created directly from `adapter`'s Vulkan physical device.
-    unsafe { adapter.create_device_from_hal::<Vulkan>(hal_open, &desc, None) }.ok()
+    unsafe { adapter.create_device_from_hal::<Vulkan>(hal_open, &desc) }.ok()
 }

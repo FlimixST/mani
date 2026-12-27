@@ -1,5 +1,23 @@
 use thiserror::Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum SurfaceAcquireError {
+    #[error("surface acquire timed out")]
+    Timeout,
+
+    #[error("surface is occluded")]
+    Occluded,
+
+    #[error("surface configuration is outdated")]
+    Outdated,
+
+    #[error("surface was lost")]
+    Lost,
+
+    #[error("surface acquire validation error")]
+    Validation,
+}
+
 #[derive(Debug, Error)]
 pub enum GpuError {
     #[error("no compatible GPU adapter found")]
@@ -15,7 +33,7 @@ pub enum GpuError {
     SurfaceUnsupported,
 
     #[error("failed to acquire surface texture: {0}")]
-    SurfaceAcquire(#[from] wgpu::SurfaceError),
+    SurfaceAcquire(#[from] SurfaceAcquireError),
 
     #[error("invalid GPU dimensions: {width}x{height}")]
     InvalidDimensions { width: u32, height: u32 },

@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use crate::device::GpuContext;
-use crate::error::GpuError;
+use crate::error::{GpuError, SurfaceAcquireError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceConfig {
@@ -33,12 +33,13 @@ impl SurfaceConfig {
 #[derive(Debug)]
 pub struct SurfaceFrame {
     texture: wgpu::SurfaceTexture,
+    suboptimal: bool,
 }
 
 impl SurfaceFrame {
     #[inline]
     pub const fn is_suboptimal(&self) -> bool {
-        self.texture.suboptimal
+        self.suboptimal
     }
 
     #[inline]
@@ -166,21 +167,58 @@ impl<'window> SurfaceTarget<'window> {
 
     /// Acquires the next frame, automatically reconfiguring once on `Outdated`/`Lost`.
     pub fn acquire(&self, ctx: &GpuContext) -> Result<wgpu::SurfaceTexture, GpuError> {
-        match self.surface.get_current_texture() {
-            Ok(frame) => Ok(frame),
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(ctx.device(), &self.config);
-                Ok(self.surface.get_current_texture()?)
-            }
-            Err(err) => Err(GpuError::SurfaceAcquire(err)),
-        }
+        self.acquire_frame(ctx).map(SurfaceFrame::into_inner)
     }
 
     /// Acquires the next frame wrapped in [`SurfaceFrame`] with suboptimal status inspection.
     pub fn acquire_frame(&self, ctx: &GpuContext) -> Result<SurfaceFrame, GpuError> {
-        Ok(SurfaceFrame {
-            texture: self.acquire(ctx)?,
-        })
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) => Ok(SurfaceFrame {
+                texture,
+                suboptimal: false,
+            }),
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Ok(SurfaceFrame {
+                texture,
+                suboptimal: true,
+            }),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(ctx.device(), &self.config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(texture) => Ok(SurfaceFrame {
+                        texture,
+                        suboptimal: false,
+                    }),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Ok(SurfaceFrame {
+                        texture,
+                        suboptimal: true,
+                    }),
+                    wgpu::CurrentSurfaceTexture::Timeout => {
+                        Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Timeout))
+                    }
+                    wgpu::CurrentSurfaceTexture::Occluded => {
+                        Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Occluded))
+                    }
+                    wgpu::CurrentSurfaceTexture::Outdated => {
+                        Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Outdated))
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost => {
+                        Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Lost))
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Validation))
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Timeout))
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Occluded))
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                Err(GpuError::SurfaceAcquire(SurfaceAcquireError::Validation))
+            }
+        }
     }
 }
 

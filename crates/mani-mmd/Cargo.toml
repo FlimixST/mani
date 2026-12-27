@@ -14,8 +14,8 @@ bytemuck.workspace = true
 glam.workspace = true
 mani-gpu.workspace = true
 mani-shader.workspace = true
-mmd-anim-format = "0.5.9"
+mmd-anim-format.workspace = true
 mmd-anim-physics-bullet = { workspace = true, features = ["pmx-format", "runtime"] }
-mmd-anim-runtime = "0.5.9"
+mmd-anim-runtime.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true

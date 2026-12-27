@@ -59,7 +59,7 @@ impl<T: Pod> DynamicBuffer<T> {
             });
             {
                 let mut mapped = buffer.slice(..).get_mapped_range_mut();
-                mapped[..bytes.len()].copy_from_slice(bytes);
+                mapped.slice(..bytes.len()).copy_from_slice(bytes);
             }
             buffer.unmap();
             self.buffer = buffer;
@@ -158,7 +158,9 @@ impl FrameUniformRing {
             let buffer = create_uniform_buffer(ctx.device(), next_cap, true);
             {
                 let mut mapped = buffer.slice(..).get_mapped_range_mut();
-                mapped[..self.staging.len()].copy_from_slice(&self.staging);
+                mapped
+                    .slice(..self.staging.len())
+                    .copy_from_slice(&self.staging);
             }
             buffer.unmap();
             self.buffer = buffer;

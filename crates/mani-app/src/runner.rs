@@ -161,9 +161,11 @@ impl<A: App> Runner<A> {
             .with_transparent(self.config.transparent);
         let window = Arc::new(event_loop.create_window(attrs)?);
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: self.config.gpu.backends,
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                event_loop.owned_display_handle(),
+            ))
         });
         let raw_surface = instance
             .create_surface(Arc::clone(&window))
@@ -286,12 +288,12 @@ impl<A: App> ApplicationHandler for Runner<A> {
                     };
                     state.app.update(&mut ctx);
                     if !*ctx.exit_requested {
-                        match state.surface.acquire(&state.gpu) {
+                        match state.surface.acquire_frame(&state.gpu) {
                             Ok(frame) => {
-                                if frame.suboptimal {
+                                if frame.is_suboptimal() {
                                     state.needs_reconfigure = true;
                                 }
-                                if let Err(err) = state.app.render(&mut ctx, &frame) {
+                                if let Err(err) = state.app.render(&mut ctx, frame.texture()) {
                                     log::error!("render error: {err}");
                                     self.fatal_error = Some(err);
                                     *ctx.exit_requested = true;

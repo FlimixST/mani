@@ -119,8 +119,14 @@ pub fn validate_and_reflect(wgsl: &str) -> Result<ShaderReflection, ShaderError>
             name: ep.name.clone(),
             stage: match ep.stage {
                 naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
+                naga::ShaderStage::Task => wgpu::ShaderStages::TASK,
+                naga::ShaderStage::Mesh => wgpu::ShaderStages::MESH,
                 naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
                 naga::ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
+                naga::ShaderStage::RayGeneration
+                | naga::ShaderStage::Miss
+                | naga::ShaderStage::AnyHit
+                | naga::ShaderStage::ClosestHit => wgpu::ShaderStages::NONE,
             },
         })
         .collect();
@@ -183,6 +189,10 @@ fn reflect_handle_type(inner: &naga::TypeInner) -> BindingKind {
                 }
             }
             naga::ImageClass::Storage { .. } => BindingKind::StorageBuffer { read_only: false },
+            naga::ImageClass::External => BindingKind::Texture2D {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                multisampled: false,
+            },
         },
         _ => BindingKind::UniformBuffer { min_size: 0 },
     }

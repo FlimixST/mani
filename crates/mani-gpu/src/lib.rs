@@ -10,7 +10,7 @@ pub mod transient;
 
 pub use buffer::{DynamicBuffer, FrameUniformRing, align_up};
 pub use device::{GpuConfig, GpuContext};
-pub use error::GpuError;
+pub use error::{GpuError, SurfaceAcquireError};
 pub use pipeline_cache::{BlendMode, PipelineCache, RenderPipelineKey};
 pub use surface::{SurfaceConfig, SurfaceFrame, SurfaceTarget};
 pub use target::{MsaaSamples, RenderTarget, RenderTargetDesc};
