@@ -394,6 +394,258 @@ fn fs_main(
 }
 "#;
 
+/// Full depth/prepass/shadow shader template for [`MmdToonMaterial`].
+///
+/// Discards fragments below the toon alpha cutoff in prepass and shadow passes so
+/// transparent margins in PMX textures do not occlude geometry behind them.
+pub const WGSL_MMD_TOON_DEPTH: &str = r#"
+{{ vertex_input_code }}
+{{ binding_code }}
+{{ scene_lighting_structs }}
+{$ include 'modules/geometry/morphing' $}
+{$ include 'modules/geometry/skinning' $}
+
+$$ if USE_GPU_SCENE is defined
+{$ include 'modules/gpu_scene_transform' $}
+$$ endif
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    if (len_sq > 1e-12) {
+        return v * inverseSqrt(len_sq);
+    }
+    return fallback;
+}
+
+struct VertexOutput {
+    @builtin(position) @invariant position: vec4<f32>,
+    $$ if HAS_ALBEDO_MAP and HAS_UV
+    @location({{ loc.next() }}) uv: vec2<f32>,
+    $$ endif
+    $$ if OUTPUT_NORMAL and HAS_NORMAL
+    @location({{ loc.next() }}) world_normal: vec3<f32>,
+    $$ endif
+    $$ if HAS_VELOCITY_TARGET is defined
+    @location({{ loc.next() }}) curr_unjittered_clip_position: vec4<f32>,
+    @location({{ loc.next() }}) prev_clip_position: vec4<f32>,
+    $$ endif
+};
+
+@vertex
+$$ if USE_GPU_SCENE is defined
+fn vs_main(
+    in: VertexInput,
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> VertexOutput {
+$$ else
+fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+$$ endif
+    var out: VertexOutput;
+    var local_position = vec3<f32>(in.position.xyz);
+
+    $$ if HAS_VELOCITY_TARGET is defined
+    var prev_local_position = vec3<f32>(in.position.xyz);
+    $$ endif
+
+    $$ if OUTPUT_NORMAL and HAS_NORMAL
+    var local_normal = vec3<f32>(in.normal.xyz);
+    $$ endif
+
+    $$ if HAS_MORPH_TARGETS
+        let morphed = apply_morph_targets(
+            vertex_index,
+            local_position,
+            $$ if HAS_VELOCITY_TARGET is defined
+            prev_local_position,
+            $$ endif
+            $$ if HAS_MORPH_NORMALS and HAS_NORMAL and not SHADOW_PASS and (OUTPUT_NORMAL or not IS_PREPASS)
+            local_normal,
+            $$ endif
+        );
+        local_position = morphed.position;
+        $$ if HAS_VELOCITY_TARGET is defined
+        prev_local_position = morphed.prev_position;
+        $$ endif
+        $$ if HAS_MORPH_NORMALS and HAS_NORMAL and not SHADOW_PASS and (OUTPUT_NORMAL or not IS_PREPASS)
+        local_normal = morphed.normal;
+        $$ endif
+    $$ endif
+
+    var local_pos = vec4<f32>(local_position, 1.0);
+    $$ if HAS_VELOCITY_TARGET is defined
+    var prev_local_pos = vec4<f32>(prev_local_position, 1.0);
+    $$ endif
+
+    $$ if HAS_SKINNING and SUPPORT_SKINNING
+        let skinned = compute_skinned_vertex(
+            local_pos,
+            $$ if HAS_VELOCITY_TARGET is defined
+            prev_local_pos,
+            $$ endif
+            $$ if HAS_NORMAL and not SHADOW_PASS and (OUTPUT_NORMAL or not IS_PREPASS)
+            local_normal,
+            $$ endif
+            vec4<u32>(in.joints),
+            in.weights,
+        );
+        local_pos = skinned.position;
+        $$ if HAS_VELOCITY_TARGET is defined
+        prev_local_pos = skinned.prev_position;
+        $$ endif
+        $$ if HAS_NORMAL and not SHADOW_PASS and (OUTPUT_NORMAL or not IS_PREPASS)
+        local_normal = skinned.normal;
+        $$ endif
+    $$ endif
+
+    $$ if USE_GPU_SCENE is defined
+    let gpu_scene_visible = st_gpu_scene_visible_instances[instance_index];
+    let gpu_scene_slot = gpu_scene_visible.slot;
+    let model_world_matrix = st_gpu_scene_instances[gpu_scene_slot].world_matrix;
+        $$ if HAS_VELOCITY_TARGET is defined
+    let model_previous_world_matrix = st_gpu_scene_instances[gpu_scene_slot].previous_world_matrix;
+        $$ endif
+        $$ if OUTPUT_NORMAL and HAS_NORMAL
+    let model_normal_matrix = gpu_scene_normal_matrix_from_inverse(
+        st_gpu_scene_instances[gpu_scene_slot].world_matrix_inverse,
+    );
+        $$ endif
+    $$ else
+    let model_world_matrix = u_model.world_matrix;
+        $$ if HAS_VELOCITY_TARGET is defined
+    let model_previous_world_matrix = u_model.previous_world_matrix;
+        $$ endif
+        $$ if OUTPUT_NORMAL and HAS_NORMAL
+    let model_normal_matrix = u_model.normal_matrix;
+        $$ endif
+    $$ endif
+
+    let world_pos = model_world_matrix * local_pos;
+
+    $$ if SHADOW_PASS
+    out.position = u_shadow_light.view_projection * world_pos;
+    $$ elif UNJITTERED_DEPTH
+    out.position = u_render_state.unjittered_view_projection * world_pos;
+    $$ else
+    out.position = u_render_state.view_projection * world_pos;
+    $$ endif
+
+    $$ if HAS_VELOCITY_TARGET is defined
+    let prev_world_pos = model_previous_world_matrix * prev_local_pos;
+    out.prev_clip_position = u_render_state.prev_unjittered_view_projection * prev_world_pos;
+    out.curr_unjittered_clip_position = u_render_state.unjittered_view_projection * world_pos;
+    $$ endif
+
+    $$ if HAS_ALBEDO_MAP and HAS_UV
+    out.uv = in.uv;
+    $$ endif
+
+    $$ if OUTPUT_NORMAL and HAS_NORMAL
+    out.world_normal = safe_normalize(model_normal_matrix * local_normal, vec3<f32>(0.0, 1.0, 0.0));
+    $$ endif
+
+    return out;
+}
+
+$$ if HAS_VELOCITY_TARGET is defined
+fn temporal_motion(current: vec4<f32>, previous: vec4<f32>) -> vec4<f32> {
+    if (current.w <= 0.000001 || previous.w <= 0.000001
+        || previous.z <= 0.0 || previous.z > previous.w
+        || any(abs(previous.xy) > vec2<f32>(previous.w * 3.0))) {
+        return vec4<f32>(2.0, 2.0, 0.0, 0.0);
+    }
+    let velocity = (current.xy / current.w - previous.xy / previous.w) * vec2<f32>(0.5, -0.5);
+    return vec4<f32>(clamp(velocity, vec2<f32>(-2.0), vec2<f32>(2.0)), previous.z / previous.w, 1.0);
+}
+$$ endif
+
+$$ if OUTPUT_NORMAL
+
+struct FragmentOutput {
+    @location(0) normal: vec4<f32>,
+
+    $$ if OUTPUT_FEATURE_ID is defined
+    @location(1) feature_id: vec2<u32>,
+    $$ endif
+
+    $$ if HAS_VELOCITY_TARGET is defined
+        $$ if OUTPUT_FEATURE_ID is defined
+    @location(2) velocity: vec4<f32>,
+        $$ else
+    @location(1) velocity: vec4<f32>,
+        $$ endif
+    $$ endif
+};
+
+@fragment
+fn fs_main(varyings: VertexOutput) -> FragmentOutput {
+    var alpha = u_material.diffuse_color.a;
+    $$ if HAS_ALBEDO_MAP and HAS_UV
+    alpha = alpha * textureSample(t_albedo_map, s_albedo_map, varyings.uv).a;
+    $$ endif
+    if (alpha < 0.05) {
+        discard;
+    }
+
+    var out: FragmentOutput;
+    $$ if HAS_NORMAL
+    let view_normal = safe_normalize(
+        (u_render_state.view_matrix * vec4<f32>(varyings.world_normal, 0.0)).xyz,
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    out.normal = vec4<f32>(view_normal * 0.5 + 0.5, 1.0);
+    $$ else
+    out.normal = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    $$ endif
+
+    $$ if OUTPUT_FEATURE_ID is defined
+    out.feature_id = vec2<u32>(0u, 0u);
+    $$ endif
+
+    $$ if HAS_VELOCITY_TARGET is defined
+    out.velocity = temporal_motion(varyings.curr_unjittered_clip_position, varyings.prev_clip_position);
+    $$ endif
+
+    return out;
+}
+
+$$ elif HAS_VELOCITY_TARGET is defined
+
+struct FragmentOutput {
+    @location(0) velocity: vec4<f32>,
+};
+
+@fragment
+fn fs_main(varyings: VertexOutput) -> FragmentOutput {
+    var alpha = u_material.diffuse_color.a;
+    $$ if HAS_ALBEDO_MAP and HAS_UV
+    alpha = alpha * textureSample(t_albedo_map, s_albedo_map, varyings.uv).a;
+    $$ endif
+    if (alpha < 0.05) {
+        discard;
+    }
+
+    var out: FragmentOutput;
+    out.velocity = temporal_motion(varyings.curr_unjittered_clip_position, varyings.prev_clip_position);
+    return out;
+}
+
+$$ else
+
+@fragment
+fn fs_main(varyings: VertexOutput) {
+    var alpha = u_material.diffuse_color.a;
+    $$ if HAS_ALBEDO_MAP and HAS_UV
+    alpha = alpha * textureSample(t_albedo_map, s_albedo_map, varyings.uv).a;
+    $$ endif
+    if (alpha < 0.05) {
+        discard;
+    }
+}
+
+$$ endif
+"#;
+
 /// Generates a 1x256 RGBA8 fallback ramp matching MMD shared `toon01.bmp`..`toon10.bmp`
 /// (`index` in `0..10`).
 #[must_use]
@@ -919,6 +1171,10 @@ impl RenderableMaterialTrait for MmdToonMaterial {
 
     fn shader_template_mode(&self) -> ShaderTemplateMode {
         ShaderTemplateMode::MaterialBody
+    }
+
+    fn depth_shader_template(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(WGSL_MMD_TOON_DEPTH))
     }
 
     fn supports_extracted_rendering(&self) -> bool {
