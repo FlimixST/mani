@@ -346,11 +346,11 @@ where
     }
 
     fn alloc_node(&mut self, node: LruNode<K>) -> usize {
-        if let Some(slot) = self.free_slots.pop() {
-            if let Some(cell) = self.nodes.get_mut(slot) {
-                *cell = Some(node);
-                return slot;
-            }
+        if let Some(slot) = self.free_slots.pop()
+            && let Some(cell) = self.nodes.get_mut(slot)
+        {
+            *cell = Some(node);
+            return slot;
         }
         let slot = self.nodes.len();
         self.nodes.push(Some(node));

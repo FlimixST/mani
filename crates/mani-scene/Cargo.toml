@@ -1,6 +1,6 @@
 [package]
 name = "mani-scene"
-description = "Lightweight scene graph, typed components, cameras, lights, and GPU particles"
+description = "Scene graph facade over myth_scene with 2D camera and CPU particle simulation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,5 +13,6 @@ workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 mani-core.workspace = true
-rustc-hash.workspace = true
-thiserror.workspace = true
+myth_core.workspace = true
+myth_resources.workspace = true
+myth_scene.workspace = true

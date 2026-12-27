@@ -381,11 +381,11 @@ fn record_blur_pass(
     tex_bg: &wgpu::BindGroup,
     uniform_offset: u32,
 ) {
-    // LoadOp::DontCare is unsafe in wgpu 24; keep safe LoadOp::Clear for opaque pyramid targets.
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: target_view,
+            depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -395,6 +395,7 @@ fn record_blur_pass(
         depth_stencil_attachment: None,
         occlusion_query_set: None,
         timestamp_writes: None,
+        multiview_mask: None,
     });
     fullscreen.draw(&mut pass, pipeline, tex_bg, uniform_offset);
 }
@@ -405,22 +406,24 @@ mod tests {
     use mani_gpu::GpuConfig;
 
     #[test]
-    fn kawase_shaders_validate_via_shader_registry() {
+    fn kawase_shaders_validate_via_shader_registry() -> Result<(), Box<dyn std::error::Error>> {
         let mut shaders = ShaderRegistry::new();
-        let blur = KawaseBlur::new(&mut shaders).unwrap();
-        let down = shaders.compile(blur.down_shader_id(), &[]).unwrap();
-        let up = shaders.compile(blur.up_shader_id(), &[]).unwrap();
+        let blur = KawaseBlur::new(&mut shaders)?;
+        let down = shaders.compile(blur.down_shader_id(), &[])?;
+        let up = shaders.compile(blur.up_shader_id(), &[])?;
         assert_eq!(down.reflection.entry_points.len(), 2);
         assert_eq!(up.reflection.entry_points.len(), 2);
+        Ok(())
     }
 
     #[test]
-    fn kawase_apply_multi_pass_validates_dynamic_offsets_on_gpu() {
+    fn kawase_apply_multi_pass_validates_dynamic_offsets_on_gpu()
+    -> Result<(), Box<dyn std::error::Error>> {
         let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
-            return;
+            return Ok(());
         };
         let mut shaders = ShaderRegistry::new();
-        let blur = KawaseBlur::new(&mut shaders).unwrap();
+        let blur = KawaseBlur::new(&mut shaders)?;
         let mut fullscreen = FullscreenPass::new(&ctx);
         let mut pool = TransientTexturePool::default();
         pool.begin_frame();
@@ -463,9 +466,9 @@ mod tests {
             format,
             3,
             1.0,
-        )
-        .unwrap();
+        )?;
         ctx.queue().submit(std::iter::once(encoder.finish()));
-        ctx.device().poll(wgpu::Maintain::Wait);
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+        Ok(())
     }
 }

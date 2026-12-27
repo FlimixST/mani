@@ -1,4 +1,4 @@
-use glam::Mat4;
+use glam::{Affine3A, Mat4, Vec3};
 use mani_mmd::mmd_anim_format::vpd::VpdBonePose;
 use mani_mmd::mmd_anim_format::{
     PmxPartsBoneDescriptor, PmxPartsDescriptor, PmxPartsIndexSizes, PmxPartsInput,
@@ -8,7 +8,12 @@ use mani_mmd::mmd_anim_format::{
     export_vmd_animation, export_vpd_pose,
 };
 use mani_mmd::mmd_anim_runtime::PhysicsMode;
-use mani_mmd::{MmdError, MmdModel, MmdSphereMode, load_vpd_bytes};
+use mani_mmd::myth_resources::material::Material;
+use mani_mmd::myth_scene::skeleton::Skeleton;
+use mani_mmd::{
+    MMD_TO_METERS, MmdError, MmdModel, MmdMythRig, MmdSphereMode, MmdToonMaterial, load_vpd_bytes,
+    pmx_skinning_matrix_to_myth,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -259,5 +264,111 @@ fn invalid_asset_bytes_return_import_errors() -> TestResult {
         load_vpd_bytes(b"NOT_VPD"),
         Err(MmdError::Import(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn myth_geometry_converts_lh_to_rh_and_syncs_morphs_and_skeleton() -> TestResult {
+    let model = MmdModel::from_pmx_bytes(&build_test_pmx_bytes()?)?;
+    assert!(matches!(
+        model.to_myth_geometry_with_scale(0.0),
+        Err(MmdError::InvalidGeometry(_))
+    ));
+
+    let mut myth_asset = model.to_myth_geometry()?;
+    assert_eq!(myth_asset.materials.len(), 1);
+    assert_eq!(myth_asset.submeshes.len(), 1);
+    assert_eq!(myth_asset.submeshes[0].material_index, 0);
+    assert_eq!(myth_asset.submeshes[0].index_range, 0..3);
+
+    // Geometry advertises skinning defines automatically from joints + weights attributes.
+    let defines = myth_asset.geometry.shader_defines();
+    assert!(defines.get("HAS_POSITION").is_some());
+    assert!(defines.get("HAS_NORMAL").is_some());
+    assert!(defines.get("HAS_UV").is_some());
+    assert!(defines.get("SUPPORT_SKINNING").is_some());
+
+    // Position 1 was [1, 0, 0] in PMX -> [0.08, 0, 0] in Myth meters; normal [0, 0, 1] -> [0, 0, -1].
+    let pos_attr = myth_asset
+        .geometry
+        .get_attribute("position")
+        .ok_or("missing position")?;
+    let p1 = pos_attr.read_vec3(1).ok_or("missing vertex 1")?;
+    assert!((p1 - Vec3::new(MMD_TO_METERS, 0.0, 0.0)).length() < 1e-6);
+
+    let nor_attr = myth_asset
+        .geometry
+        .get_attribute("normal")
+        .ok_or("missing normal")?;
+    let n0 = nor_attr.read_vec3(0).ok_or("missing normal 0")?;
+    assert!((n0 - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-6);
+
+    // Triangle winding flips from PMX [0, 1, 2] (CW) to Myth [0, 2, 1] (CCW).
+    let index_attr = myth_asset
+        .geometry
+        .index_attribute()
+        .ok_or("missing index buffer")?;
+    let index_bytes = index_attr.data.as_ref().ok_or("missing index bytes")?;
+    let indices: &[u32] = bytemuck::cast_slice(index_bytes);
+    assert_eq!(indices, &[0, 2, 1]);
+
+    // Submesh geometry shares the same underlying vertex buffer ID and sets draw_range.
+    let mut submesh = myth_asset
+        .submesh_geometry(0)
+        .ok_or("missing submesh geometry")?;
+    assert_eq!(submesh.draw_range, 0..3);
+    assert_eq!(
+        submesh
+            .get_attribute("position")
+            .ok_or("missing submesh position")?
+            .buffer
+            .id(),
+        pos_attr.buffer.id()
+    );
+
+    // Custom material wraps cleanly in myth_resources::Material and downcasts back.
+    let wrapped = Material::from(myth_asset.materials.remove(0));
+    assert!(wrapped.as_custom::<MmdToonMaterial>().is_some());
+    assert!(wrapped.as_renderable().supports_extracted_rendering());
+
+    // Evaluate VMD frame 15 (root X=+1.5, smile morph=0.5 with vertex 0 Y=+2.0) and sync into Myth.
+    let clip = model.load_vmd_bytes(&build_test_vmd_bytes()?)?;
+    let mut player = model.instantiate();
+    player.evaluate_frame(&clip, 15.0, 1.0 / 60.0)?;
+
+    let mut rig = MmdMythRig::from_geometry(&myth_asset);
+    rig.sync_vertex_morphs(&model, &player, &mut submesh);
+    let morphed_v0 = submesh
+        .get_attribute("position")
+        .ok_or("missing morphed position")?
+        .read_vec3(0)
+        .ok_or("missing morphed v0")?;
+    let expected_y = 2.0 * 0.5 * MMD_TO_METERS;
+    assert!((morphed_v0.y - expected_y).abs() < 1e-4);
+
+    let mut skeleton = Skeleton::new(
+        "mmd_test",
+        Vec::new(),
+        vec![Affine3A::IDENTITY; model.bone_count()],
+        0,
+    );
+    skeleton.joint_matrices = mani_mmd::myth_resources::buffer::CpuBuffer::new(
+        vec![Mat4::IDENTITY; model.bone_count()],
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        Some("test_joints"),
+    );
+    rig.sync_skeleton_matrices(&player, &mut skeleton);
+    let expected_root_x = 1.5 * MMD_TO_METERS;
+    assert!((skeleton.joint_matrices.read()[0].w_axis.x - expected_root_x).abs() < 1e-4);
+
+    // Calling sync again with the same pose skips redundant buffer version bumps.
+    let version_after_first = skeleton.joint_matrices.version();
+    rig.sync_skeleton_matrices(&player, &mut skeleton);
+    assert_eq!(skeleton.joint_matrices.version(), version_after_first);
+
+    // Verify S * M * S^-1 preserves Z translation sign flip.
+    let pmx_z = Mat4::from_translation(Vec3::new(0.0, 0.0, 10.0));
+    let myth_z = pmx_skinning_matrix_to_myth(pmx_z, MMD_TO_METERS);
+    assert!((myth_z.w_axis.z + 10.0 * MMD_TO_METERS).abs() < 1e-6);
     Ok(())
 }

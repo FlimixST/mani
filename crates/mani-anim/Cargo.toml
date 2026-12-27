@@ -1,6 +1,6 @@
 [package]
 name = "mani-anim"
-description = "Format-agnostic skeletal animation, morph targets, and glTF loader"
+description = "Skeletal animation, morph targets, and glTF 2.0 loading facade over myth_animation and myth_assets"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,8 +10,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-bytemuck.workspace = true
-glam.workspace = true
-gltf.workspace = true
-mani-core.workspace = true
-thiserror.workspace = true
+myth_animation.workspace = true
+myth_assets = { workspace = true, features = ["gltf"] }
+myth_core.workspace = true
+myth_resources.workspace = true
+myth_scene.workspace = true

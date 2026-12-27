@@ -608,11 +608,9 @@ impl WgpuContext {
 
         let missing_features = init_config.required_features.difference(device.features());
         if !missing_features.is_empty() {
-            return Err(Error::Render(
-                myth_core::RenderError::RequestDeviceFailed(format!(
-                    "external device is missing required features: {missing_features:?}"
-                )),
-            ));
+            return Err(Error::Render(myth_core::RenderError::RequestDeviceFailed(
+                format!("external device is missing required features: {missing_features:?}"),
+            )));
         }
 
         let gpu_driven_capabilities = GpuDrivenCapabilities::from_device(&device);

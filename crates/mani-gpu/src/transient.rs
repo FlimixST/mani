@@ -99,12 +99,12 @@ impl TransientTexturePool {
 
     /// Acquires an unused texture matching `desc`, allocating a new GPU texture only on miss.
     pub fn acquire(&mut self, ctx: &GpuContext, desc: TransientTextureDesc) -> Arc<PooledTexture> {
-        if let Some(entries) = self.buckets.get_mut(&desc) {
-            if let Some(entry) = entries.iter_mut().find(|e| !e.in_use) {
-                entry.in_use = true;
-                entry.last_used_frame = self.frame_index;
-                return Arc::clone(&entry.tex);
-            }
+        if let Some(entries) = self.buckets.get_mut(&desc)
+            && let Some(entry) = entries.iter_mut().find(|e| !e.in_use)
+        {
+            entry.in_use = true;
+            entry.last_used_frame = self.frame_index;
+            return Arc::clone(&entry.tex);
         }
 
         let byte_size = estimate_transient_bytes(desc);

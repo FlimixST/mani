@@ -122,8 +122,8 @@ impl FullscreenPass {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mani_2d_fullscreen_pipeline_layout"),
-            bind_group_layouts: &[&uniform_layout, &texture_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&uniform_layout), Some(&texture_layout)],
+            immediate_size: 0,
         });
 
         let uniform_ring = FrameUniformRing::new(ctx, INITIAL_UNIFORM_RING_BYTES);
@@ -214,7 +214,7 @@ impl FullscreenPass {
                     },
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
-                    multiview: None,
+                    multiview_mask: None,
                     cache: None,
                 });
             Ok(pipeline)
@@ -592,11 +592,11 @@ fn encode_fullscreen_pass(
     tex_bg: &wgpu::BindGroup,
     uniform_offset: u32,
 ) {
-    // LoadOp::DontCare is unsafe in wgpu 24; keep safe LoadOp::Load to preserve blended targets.
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: target_view,
+            depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Load,
@@ -606,6 +606,7 @@ fn encode_fullscreen_pass(
         depth_stencil_attachment: None,
         occlusion_query_set: None,
         timestamp_writes: None,
+        multiview_mask: None,
     });
     fullscreen.draw(&mut pass, pipeline, tex_bg, uniform_offset);
 }
@@ -615,10 +616,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn color_grade_and_custom_filter_validate_via_shader_registry() {
+    fn color_grade_and_custom_filter_validate_via_shader_registry()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut shaders = ShaderRegistry::new();
-        let grade = ColorGradePass::new(&mut shaders).unwrap();
-        let compiled = shaders.compile(grade.shader_id(), &[]).unwrap();
+        let grade = ColorGradePass::new(&mut shaders)?;
+        let compiled = shaders.compile(grade.shader_id(), &[])?;
         assert_eq!(compiled.reflection.entry_points.len(), 2);
 
         let custom_wgsl = r#"
@@ -633,11 +635,11 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     return vec4<f32>(mix(c.rgb, vec3<f32>(1.0) - c.rgb, params.amount), c.a);
 }
 "#;
-        let filter = TextureFilterPass::new(&mut shaders, "invert", custom_wgsl).unwrap();
+        let filter = TextureFilterPass::new(&mut shaders, "invert", custom_wgsl)?;
         assert!(shaders.compile(filter.shader_id(), &[]).is_ok());
 
-        // Broken WGSL is rejected immediately on CPU by naga.
         let invalid = TextureFilterPass::new(&mut shaders, "broken", "fn broken( {");
         assert!(matches!(invalid, Err(Error2D::Shader(_))));
+        Ok(())
     }
 }

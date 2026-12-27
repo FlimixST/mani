@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["vendor/myth"]
 members = [
     "crates/mani-core",
     "crates/mani-gpu",
@@ -18,14 +19,13 @@ members = [
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 license = "MIT"
 
 [workspace.dependencies]
 ash = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.32.1", features = ["bytemuck"] }
-gltf = { version = "1", features = ["KHR_materials_unlit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga", "hdr"] }
 kira = "0.10"
 log = "0.4"
@@ -39,15 +39,12 @@ myth_render = { path = "vendor/myth/crates/myth_render", default-features = fals
 myth_resources = { path = "vendor/myth/crates/myth_resources" }
 myth_scene = { path = "vendor/myth/crates/myth_scene" }
 naga = { version = "29.0.4", features = ["wgsl-in"] }
-naga_oil = "0.22"
 parley = "0.14"
 peniko = "0.6"
 pollster = "0.4"
 rapier3d = "0.23"
 raw-window-handle = "0.6"
-resvg = "0.45"
 rustc-hash = "2"
-swash = "0.2"
 thiserror = "2"
 vello = "0.10"
 vello_svg = "0.12"

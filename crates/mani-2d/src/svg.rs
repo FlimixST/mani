@@ -1,213 +1,115 @@
-use std::fmt;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use peniko::{BlendMode, Brush, Fill};
+use vello::kurbo::{Affine, Shape, Stroke};
+use vello_svg::RenderSink;
 
-use resvg::tiny_skia;
-use resvg::usvg;
-use rustc_hash::FxHashMap;
-
-use crate::atlas::{Atlas, AtlasRect};
 use crate::error::Error2D;
 
-/// Cache key combining SVG payload hash, byte length, and target pixel size.
-///
-/// Avoids cloning the full SVG byte buffer on every lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SvgKey {
-    content_hash: u64,
-    content_len: usize,
-    width: u32,
-    height: u32,
-}
+// Bridges vello_svg 0.12's backend-agnostic RenderSink to vello 0.10's Scene
+// without pulling a duplicate vello 0.12 / wgpu 30 dependency tree.
+struct VelloSceneSink<'a>(&'a mut vello::Scene);
 
-impl SvgKey {
-    fn new(svg_bytes: &[u8], width: u32, height: u32) -> Self {
-        let mut hasher = DefaultHasher::new();
-        svg_bytes.hash(&mut hasher);
-        Self {
-            content_hash: hasher.finish(),
-            content_len: svg_bytes.len(),
-            width,
-            height,
-        }
-    }
-}
-
-/// Rasterizes SVG documents via `resvg` and caches them inside an [`Atlas`].
-pub struct SvgCache {
-    atlas: Atlas,
-    entries: FxHashMap<SvgKey, AtlasRect>,
-    options: usvg::Options<'static>,
-}
-
-impl fmt::Debug for SvgCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SvgCache")
-            .field("atlas_id", &self.atlas.id())
-            .field("atlas_size", &self.atlas.size())
-            .field("entry_count", &self.entries.len())
-            .finish()
-    }
-}
-
-impl SvgCache {
-    pub fn new(atlas_width: u32, atlas_height: u32) -> Result<Self, Error2D> {
-        let atlas = Atlas::new(atlas_width, atlas_height)?;
-        Ok(Self {
-            atlas,
-            entries: FxHashMap::default(),
-            options: usvg::Options::default(),
-        })
-    }
-
-    #[inline]
-    pub fn atlas(&self) -> &Atlas {
-        &self.atlas
-    }
-
-    #[inline]
-    pub fn atlas_mut(&mut self) -> &mut Atlas {
-        &mut self.atlas
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.atlas.clear();
-    }
-
-    /// Returns the cached [`AtlasRect`] for `svg_bytes` at `width x height`, rasterizing on miss.
-    pub fn get_or_rasterize(
+impl RenderSink for VelloSceneSink<'_> {
+    fn push_layer(
         &mut self,
-        svg_bytes: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<AtlasRect, Error2D> {
-        if width == 0 || height == 0 {
-            return Err(Error2D::InvalidDimensions { width, height });
-        }
-
-        let key = SvgKey::new(svg_bytes, width, height);
-        if let Some(&rect) = self.entries.get(&key) {
-            return Ok(rect);
-        }
-
-        let rgba = rasterize_svg_with_options(svg_bytes, width, height, &self.options)?;
-        let rect = match self.atlas.insert_rgba(width, height, &rgba) {
-            Ok(rect) => rect,
-            Err(Error2D::AtlasFull { .. }) => {
-                self.clear();
-                self.atlas.insert_rgba(width, height, &rgba)?
-            }
-            Err(err) => return Err(err),
-        };
-
-        self.entries.insert(key, rect);
-        Ok(rect)
+        blend: impl Into<BlendMode>,
+        alpha: f32,
+        transform: Affine,
+        shape: &impl Shape,
+    ) {
+        self.0
+            .push_layer(Fill::NonZero, blend, alpha, transform, shape);
     }
 
-    /// Rasterizes `svg_bytes` directly to straight-alpha RGBA8 without touching the cache.
-    pub fn rasterize_to_rgba(
-        svg_bytes: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<Vec<u8>, Error2D> {
-        rasterize_svg_with_options(svg_bytes, width, height, &usvg::Options::default())
+    fn pop_layer(&mut self) {
+        self.0.pop_layer();
+    }
+
+    fn fill(
+        &mut self,
+        fill: Fill,
+        transform: Affine,
+        brush: &Brush,
+        brush_transform: Affine,
+        shape: &impl Shape,
+    ) {
+        self.0
+            .fill(fill, transform, brush, Some(brush_transform), shape);
+    }
+
+    fn stroke(
+        &mut self,
+        stroke: &Stroke,
+        transform: Affine,
+        brush: &Brush,
+        brush_transform: Affine,
+        shape: &impl Shape,
+    ) {
+        self.0
+            .stroke(stroke, transform, brush, Some(brush_transform), shape);
     }
 }
 
-fn rasterize_svg_with_options(
-    svg_bytes: &[u8],
-    width: u32,
-    height: u32,
-    options: &usvg::Options<'_>,
-) -> Result<Vec<u8>, Error2D> {
-    if width == 0 || height == 0 {
-        return Err(Error2D::InvalidDimensions { width, height });
-    }
+/// Parses an SVG string into a [`vello_svg::usvg::Tree`] with default options.
+pub fn parse_svg(svg: &str) -> Result<vello_svg::usvg::Tree, Error2D> {
+    parse_svg_with_options(svg, &vello_svg::usvg::Options::default())
+}
 
-    let tree =
-        usvg::Tree::from_data(svg_bytes, options).map_err(|e| Error2D::SvgParse(e.to_string()))?;
+/// Parses an SVG string into a [`vello_svg::usvg::Tree`] with explicit `usvg` options.
+pub fn parse_svg_with_options(
+    svg: &str,
+    options: &vello_svg::usvg::Options<'_>,
+) -> Result<vello_svg::usvg::Tree, Error2D> {
+    Ok(vello_svg::usvg::Tree::from_str(svg, options).map_err(vello_svg::Error::from)?)
+}
 
-    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(Error2D::SvgRenderFailed)?;
-    let tree_size = tree.size();
-    let scale_x = if tree_size.width() > 0.0 {
-        width as f32 / tree_size.width()
-    } else {
-        1.0
-    };
-    let scale_y = if tree_size.height() > 0.0 {
-        height as f32 / tree_size.height()
-    } else {
-        1.0
-    };
-    let transform = tiny_skia::Transform::from_scale(scale_x, scale_y);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
+/// Appends a parsed [`vello_svg::usvg::Tree`] into `scene` with `transform`.
+pub fn append_svg_tree(scene: &mut vello::Scene, tree: &vello_svg::usvg::Tree, transform: Affine) {
+    let mut sink = VelloSceneSink(scene);
+    vello_svg::append_tree_with_transform(&mut sink, tree, transform);
+}
 
-    // Convert tiny-skia premultiplied RGBA8 into straight RGBA8 in-place.
-    let mut pixels = pixmap.take();
-    for px in pixels.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px.fill(0);
-        } else if a < 255 {
-            let a_u16 = u16::from(a);
-            px[0] = u8::try_from((u16::from(px[0]) * 255 / a_u16).min(255)).unwrap_or(255);
-            px[1] = u8::try_from((u16::from(px[1]) * 255 / a_u16).min(255)).unwrap_or(255);
-            px[2] = u8::try_from((u16::from(px[2]) * 255 / a_u16).min(255)).unwrap_or(255);
-        }
-    }
+/// Parses an SVG string and appends it into `scene` with `transform`.
+pub fn append_svg(scene: &mut vello::Scene, svg: &str, transform: Affine) -> Result<(), Error2D> {
+    let tree = parse_svg(svg)?;
+    append_svg_tree(scene, &tree, transform);
+    Ok(())
+}
 
-    Ok(pixels)
+/// Renders a parsed [`vello_svg::usvg::Tree`] into a new [`vello::Scene`].
+pub fn render_svg_tree(tree: &vello_svg::usvg::Tree) -> vello::Scene {
+    let mut scene = vello::Scene::new();
+    append_svg_tree(&mut scene, tree, Affine::IDENTITY);
+    scene
+}
+
+/// Parses an SVG string and renders it into a new [`vello::Scene`].
+pub fn render_svg(svg: &str) -> Result<vello::Scene, Error2D> {
+    let tree = parse_svg(svg)?;
+    Ok(render_svg_tree(&tree))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const TEST_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
-        <rect x="0" y="0" width="16" height="16" fill="#ff0000"/>
+    const SAMPLE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <rect x="2" y="2" width="28" height="28" rx="4" fill="#3366ff" stroke="#ffffff" stroke-width="2"/>
     </svg>"##;
 
     #[test]
-    fn svg_cache_rasterizes_and_reuses_entries() {
-        let mut cache = SvgCache::new(64, 64).unwrap();
-        let rect_a = cache.get_or_rasterize(TEST_SVG, 16, 16).unwrap();
-        assert_eq!(rect_a.width, 16);
-        assert_eq!(rect_a.height, 16);
-        assert_eq!(cache.len(), 1);
+    fn parse_and_append_svg_populates_vello_scene() -> Result<(), Box<dyn std::error::Error>> {
+        let scene = render_svg(SAMPLE_SVG)?;
+        assert!(!scene.encoding().is_empty());
 
-        let version_after_first = cache.atlas().version();
-        let rect_b = cache.get_or_rasterize(TEST_SVG, 16, 16).unwrap();
-        assert_eq!(rect_a, rect_b);
-        assert_eq!(cache.atlas().version(), version_after_first);
-
-        // First pixel of the filled red rect should be opaque red.
-        let pixels = cache.atlas().pixels();
-        assert_eq!(pixels[0], 255);
-        assert_eq!(pixels[1], 0);
-        assert_eq!(pixels[2], 0);
-        assert_eq!(pixels[3], 255);
+        let mut target = vello::Scene::new();
+        append_svg(&mut target, SAMPLE_SVG, Affine::translate((10.0, 20.0)))?;
+        assert!(!target.encoding().is_empty());
+        Ok(())
     }
 
     #[test]
-    fn svg_cache_rejects_invalid_svg_and_zero_size() {
-        let mut cache = SvgCache::new(64, 64).unwrap();
-        assert!(matches!(
-            cache.get_or_rasterize(TEST_SVG, 0, 16),
-            Err(Error2D::InvalidDimensions { .. })
-        ));
-        assert!(matches!(
-            cache.get_or_rasterize(b"not-an-svg", 16, 16),
-            Err(Error2D::SvgParse(_))
-        ));
+    fn invalid_svg_returns_error() {
+        let result = parse_svg("<svg><unclosed");
+        assert!(matches!(result, Err(Error2D::Svg(_))));
     }
 }

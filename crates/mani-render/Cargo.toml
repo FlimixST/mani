@@ -1,6 +1,6 @@
 [package]
 name = "mani-render"
-description = "Modular 3D renderer with RenderPass pipeline, PBR/custom materials, CSM, clustered lights, IBL, and post-processing"
+description = "3D renderer facade over myth_render sharing mani-gpu's wgpu device"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-bytemuck.workspace = true
-glam.workspace = true
-image.workspace = true
-mani-core.workspace = true
 mani-gpu.workspace = true
-mani-shader.workspace = true
-rustc-hash.workspace = true
+myth_animation.workspace = true
+myth_assets = { workspace = true, features = ["gltf"] }
+myth_core.workspace = true
+myth_render.workspace = true
+myth_resources.workspace = true
+myth_scene.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true

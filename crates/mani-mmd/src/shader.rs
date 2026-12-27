@@ -1,389 +1,223 @@
+use std::any::Any;
+use std::borrow::Cow;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use mani_gpu::BlendMode;
-use mani_shader::{Material, ShaderId, ShaderRegistry, TextureSlot};
+use myth_resources::TextureHandle;
+use myth_resources::buffer::{BufferRef, CpuBuffer, GpuData};
+use myth_resources::builder::ResourceBuilder;
+use myth_resources::material::{
+    AlphaMode, CanonicalMaterialBindingStamp, Material, MaterialPublicationGate, MaterialSettings,
+    MaterialTrait, RenderableMaterialTrait, ShaderTemplateMode, Side,
+};
+use myth_resources::shader_defines::ShaderDefines;
+use myth_resources::texture::TextureSource;
+use myth_resources::uniforms::WgslStruct;
 
 use crate::model::{MmdMaterial, MmdMaterialOverride, MmdSphereMode};
 
-/// Registry module and shader name for MMD toon shading.
+/// Shader template name registered with `myth_render` for MMD toon shading.
 pub const SHADER_MMD_TOON: &str = "mani::mmd_toon";
 
-/// Registry module and shader name for MMD inverted-hull outline edges.
-pub const SHADER_MMD_EDGE: &str = "mani::mmd_edge";
+/// WGSL material body for `myth_render` (`ShaderTemplateMode::MaterialBody`).
+///
+/// Consumes the standard `myth` geometry prelude (`VertexInput`, `VertexOutput`,
+/// `FragmentOutput`, `u_render_state`, `u_model`, and optional skinning/morph buffers).
+pub const WGSL_MMD_TOON_BODY: &str = r#"
+$$ if USE_GPU_SCENE is defined
+{$ include 'modules/gpu_scene_transform' $}
+$$ endif
 
-/// Registry module and shader name for MMD GPU compute skinning (BDEF + SDEF).
-pub const SHADER_MMD_SKINNING: &str = "mani::mmd_skinning";
+{$ include 'modules/geometry/morphing' $}
+{$ include 'modules/geometry/skinning' $}
 
-/// WGSL shader source for MMD toon shading (diffuse/ambient, view-space sphere matcap, toon ramp, specular).
-pub const WGSL_MMD_TOON: &str = r#"
-struct FrameUniforms {
-    view: mat4x4<f32>,
-    proj: mat4x4<f32>,
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    camera_params: vec4<f32>,
-};
-
-struct ModelUniforms {
-    model: mat4x4<f32>,
-};
-
-struct MmdToonUniforms {
-    diffuse_color: vec4<f32>,
-    specular_color_power: vec4<f32>,
-    ambient_color_pad: vec4<f32>,
-    edge_color: vec4<f32>,
-    light_dir_edge_size: vec4<f32>,
-    light_color_pad: vec4<f32>,
-    flags: vec4<u32>,
-    tex_tint: vec4<f32>,
-    tex_add_tint: vec4<f32>,
-    sphere_tint: vec4<f32>,
-    sphere_add_tint: vec4<f32>,
-    toon_tint: vec4<f32>,
-    toon_add_tint: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(1) @binding(0) var<uniform> model: ModelUniforms;
-@group(2) @binding(0) var<uniform> mat: MmdToonUniforms;
-@group(2) @binding(1) var albedo_tex: texture_2d<f32>;
-@group(2) @binding(2) var toon_tex: texture_2d<f32>;
-@group(2) @binding(3) var sphere_tex: texture_2d<f32>;
-@group(2) @binding(4) var mat_sampler: sampler;
-
-struct VertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) tangent: vec4<f32>,
-};
-
-struct VertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) view_normal: vec3<f32>,
-    @location(3) uv: vec2<f32>,
-};
-
-fn compute_tex_mul(tex_rgb: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
+fn mmd_tex_mul(tex_rgb: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
     let mul = tex_rgb * factor.rgb;
     return mix(vec3<f32>(1.0), mul, factor.a);
 }
 
-fn compute_tex_add(tex_rgb: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
+fn mmd_tex_add(tex_rgb: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
     let ret = tex_rgb + (tex_rgb - vec3<f32>(1.0)) * factor.a;
     return clamp(ret, vec3<f32>(0.0), vec3<f32>(1.0)) + factor.rgb;
 }
 
 @vertex
-fn vs_main(v: VertexIn) -> VertexOut {
-    let world = model.model * vec4<f32>(v.position, 1.0);
-    let normal_mat = mat3x3<f32>(
-        model.model[0].xyz,
-        model.model[1].xyz,
-        model.model[2].xyz,
+$$ if USE_GPU_SCENE is defined
+fn vs_main(
+    in: VertexInput,
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> VertexOutput {
+$$ else
+fn vs_main(in: VertexInput, @builtin(vertex_index) vertex_index: u32) -> VertexOutput {
+$$ endif
+    var out: VertexOutput;
+    var local_position = vec3<f32>(in.position.xyz);
+
+    $$ if HAS_NORMAL
+    var local_normal = vec3<f32>(in.normal.xyz);
+    $$ endif
+
+    $$ if HAS_MORPH_TARGETS
+        let morphed = apply_morph_targets(
+            vertex_index,
+            local_position,
+            $$ if HAS_MORPH_NORMALS and HAS_NORMAL
+            local_normal,
+            $$ endif
+        );
+        local_position = morphed.position;
+        $$ if HAS_MORPH_NORMALS and HAS_NORMAL
+        local_normal = morphed.normal;
+        $$ endif
+    $$ endif
+
+    var local_pos = vec4<f32>(local_position, 1.0);
+
+    $$ if HAS_SKINNING and SUPPORT_SKINNING
+        let skinned = compute_skinned_vertex(
+            local_pos,
+            $$ if HAS_NORMAL
+            local_normal,
+            $$ endif
+            vec4<u32>(in.joints),
+            in.weights,
+        );
+        local_pos = skinned.position;
+        $$ if HAS_NORMAL
+        local_normal = skinned.normal;
+        $$ endif
+    $$ endif
+
+    $$ if USE_GPU_SCENE is defined
+    let gpu_scene_visible = st_gpu_scene_visible_instances[instance_index];
+    let gpu_scene_slot = gpu_scene_visible.slot;
+    let model_world_matrix = st_gpu_scene_instances[gpu_scene_slot].world_matrix;
+        $$ if HAS_NORMAL
+    let model_normal_matrix = gpu_scene_normal_matrix_from_inverse(
+        st_gpu_scene_instances[gpu_scene_slot].world_matrix_inverse,
     );
-    let view_mat = mat3x3<f32>(
-        frame.view[0].xyz,
-        frame.view[1].xyz,
-        frame.view[2].xyz,
-    );
-    let world_n = normalize(normal_mat * v.normal);
-    var out: VertexOut;
-    out.clip_pos = frame.view_proj * world;
-    out.world_pos = world.xyz;
-    out.world_normal = world_n;
-    out.view_normal = normalize(view_mat * world_n);
-    out.uv = v.uv;
+        $$ endif
+    $$ else
+    let model_world_matrix = u_model.world_matrix;
+        $$ if HAS_NORMAL
+    let model_normal_matrix = u_model.normal_matrix;
+        $$ endif
+    $$ endif
+
+    let world_pos = model_world_matrix * local_pos;
+
+    $$ if IN_TRANSPARENT_PASS is defined
+        out.position = u_render_state.unjittered_view_projection * world_pos;
+    $$ else
+        out.position = u_render_state.view_projection * world_pos;
+    $$ endif
+
+    out.world_position = world_pos.xyz / world_pos.w;
+
+    $$ if HAS_COLOR
+        out.color = in.color;
+    $$ endif
+
+    $$ if HAS_UV
+        out.uv = in.uv;
+    $$ endif
+
+    $$ if HAS_NORMAL
+        out.geometry_normal = local_normal;
+        out.normal = normalize(model_normal_matrix * local_normal);
+    $$ endif
+
     return out;
 }
 
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.world_normal);
-    let vn = normalize(in.view_normal);
-    let l = normalize(-mat.light_dir_edge_size.xyz);
+fn fs_main(
+    varyings: VertexOutput,
+    @builtin(front_facing) is_front: bool,
+) -> FragmentOutput {
+    $$ if HAS_NORMAL
+    var n = normalize(varyings.normal);
+    n = select(-n, n, is_front);
+    $$ else
+    let n = vec3<f32>(0.0, 1.0, 0.0);
+    $$ endif
+
+    let view_mat = mat3x3<f32>(
+        u_render_state.view_matrix[0].xyz,
+        u_render_state.view_matrix[1].xyz,
+        u_render_state.view_matrix[2].xyz,
+    );
+    let vn = normalize(view_mat * n);
+    let l = normalize(-u_material.light_dir_edge_size.xyz);
 
     var color = clamp(
-        mat.diffuse_color.rgb * mat.light_color_pad.rgb + mat.ambient_color_pad.rgb,
+        u_material.diffuse_color.rgb * u_material.light_color_pad.rgb
+            + u_material.ambient_color_pad.rgb,
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
-    var alpha = mat.diffuse_color.a;
+    var alpha = u_material.diffuse_color.a;
 
-    if (mat.flags.y != 0u) {
-        let tex_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-        var tex_rgb = compute_tex_mul(tex_sample.rgb, mat.tex_tint);
-        tex_rgb = compute_tex_add(tex_rgb, mat.tex_add_tint);
-        color = color * tex_rgb;
-        alpha = alpha * tex_sample.a;
-    }
+    $$ if HAS_ALBEDO_MAP and HAS_UV
+    let tex_sample = textureSample(t_albedo_map, s_albedo_map, varyings.uv);
+    var tex_rgb = mmd_tex_mul(tex_sample.rgb, u_material.tex_tint);
+    tex_rgb = mmd_tex_add(tex_rgb, u_material.tex_add_tint);
+    color = color * tex_rgb;
+    alpha = alpha * tex_sample.a;
+    $$ endif
+
     if (alpha <= 0.0) {
         discard;
     }
 
-    if (mat.flags.w != 0u && mat.flags.x != 0u) {
+    $$ if HAS_SPHERE_MAP
+    if (u_material.flags.x != 0u) {
         let sphere_uv = vec2<f32>(vn.x * 0.5 + 0.5, 1.0 - (vn.y * 0.5 + 0.5));
-        var sphere_rgb = textureSample(sphere_tex, mat_sampler, sphere_uv).rgb;
-        sphere_rgb = compute_tex_mul(sphere_rgb, mat.sphere_tint);
-        sphere_rgb = compute_tex_add(sphere_rgb, mat.sphere_add_tint);
-        if (mat.flags.x == 1u) {
+        var sphere_rgb = textureSample(t_sphere_map, s_sphere_map, sphere_uv).rgb;
+        sphere_rgb = mmd_tex_mul(sphere_rgb, u_material.sphere_tint);
+        sphere_rgb = mmd_tex_add(sphere_rgb, u_material.sphere_add_tint);
+        if (u_material.flags.x == 1u) {
             color = color * sphere_rgb;
-        } else if (mat.flags.x == 2u) {
+        } else if (u_material.flags.x == 2u) {
             color = color + sphere_rgb;
         }
     }
+    $$ endif
 
     let half_lambert = clamp(dot(n, l) * 0.5 + 0.5, 0.0, 1.0);
+    $$ if HAS_TOON_MAP
+    var toon_rgb = textureSample(
+        t_toon_map,
+        s_toon_map,
+        vec2<f32>(0.5, 1.0 - half_lambert),
+    ).rgb;
+    $$ else
     var toon_rgb = vec3<f32>(smoothstep(0.45, 0.55, half_lambert));
-    if (mat.flags.z != 0u) {
-        toon_rgb = textureSample(toon_tex, mat_sampler, vec2<f32>(0.5, 1.0 - half_lambert)).rgb;
-    }
-    toon_rgb = compute_tex_mul(toon_rgb, mat.toon_tint);
-    toon_rgb = compute_tex_add(toon_rgb, mat.toon_add_tint);
+    $$ endif
+    toon_rgb = mmd_tex_mul(toon_rgb, u_material.toon_tint);
+    toon_rgb = mmd_tex_add(toon_rgb, u_material.toon_add_tint);
     color = color * toon_rgb;
 
-    if (mat.specular_color_power.w > 0.0 && any(mat.specular_color_power.rgb > vec3<f32>(0.0))) {
-        let v = normalize(frame.camera_pos.xyz - in.world_pos);
+    if (
+        u_material.specular_color_power.w > 0.0
+            && any(u_material.specular_color_power.rgb > vec3<f32>(0.0))
+    ) {
+        let v = normalize(u_render_state.camera_position - varyings.world_position);
         let h = normalize(l + v);
-        let spec = pow(max(dot(n, h), 0.0), mat.specular_color_power.w);
-        color = color + mat.specular_color_power.rgb * mat.light_color_pad.rgb * spec;
+        let spec = pow(max(dot(n, h), 0.0), u_material.specular_color_power.w);
+        color = color
+            + u_material.specular_color_power.rgb * u_material.light_color_pad.rgb * spec;
     }
 
-    return vec4<f32>(color, alpha);
+    return pack_fragment_output(vec4<f32>(color, alpha));
 }
 "#;
 
-/// WGSL shader source for MMD screen-space inverted-hull outline edges.
-pub const WGSL_MMD_EDGE: &str = r#"
-struct FrameUniforms {
-    view: mat4x4<f32>,
-    proj: mat4x4<f32>,
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    camera_params: vec4<f32>,
-};
-
-struct ModelUniforms {
-    model: mat4x4<f32>,
-};
-
-struct MmdToonUniforms {
-    diffuse_color: vec4<f32>,
-    specular_color_power: vec4<f32>,
-    ambient_color_pad: vec4<f32>,
-    edge_color: vec4<f32>,
-    light_dir_edge_size: vec4<f32>,
-    light_color_pad: vec4<f32>,
-    flags: vec4<u32>,
-    tex_tint: vec4<f32>,
-    tex_add_tint: vec4<f32>,
-    sphere_tint: vec4<f32>,
-    sphere_add_tint: vec4<f32>,
-    toon_tint: vec4<f32>,
-    toon_add_tint: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(1) @binding(0) var<uniform> model: ModelUniforms;
-@group(2) @binding(0) var<uniform> mat: MmdToonUniforms;
-
-struct EdgeVertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) tangent: vec4<f32>,
-    @location(4) edge_scale: f32,
-};
-
-struct EdgeVertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
-};
-
-@vertex
-fn vs_edge(v: EdgeVertexIn) -> EdgeVertexOut {
-    let world = model.model * vec4<f32>(v.position, 1.0);
-    let normal_mat = mat3x3<f32>(
-        model.model[0].xyz,
-        model.model[1].xyz,
-        model.model[2].xyz,
-    );
-    let view_mat = mat3x3<f32>(
-        frame.view[0].xyz,
-        frame.view[1].xyz,
-        frame.view[2].xyz,
-    );
-    let view_n = view_mat * normalize(normal_mat * v.normal);
-    var clip = frame.view_proj * world;
-
-    let screen_len = length(view_n.xy);
-    let edge_width = mat.light_dir_edge_size.w * max(v.edge_scale, 0.0);
-    if (screen_len > 1e-5 && edge_width > 0.0) {
-        let screen_n = view_n.xy / screen_len;
-        let viewport = max(frame.camera_params.zw, vec2<f32>(1.0, 1.0));
-        let px = edge_width * 600.0;
-        clip.x = clip.x + screen_n.x * (px / (viewport.x * 0.5)) * clip.w;
-        clip.y = clip.y + screen_n.y * (px / (viewport.y * 0.5)) * clip.w;
-    }
-
-    var out: EdgeVertexOut;
-    out.clip_pos = clip;
-    return out;
-}
-
-@fragment
-fn fs_edge() -> @location(0) vec4<f32> {
-    if (mat.edge_color.a <= 0.0) {
-        discard;
-    }
-    return mat.edge_color;
-}
-"#;
-
-/// WGSL compute shader for MMD GPU skinning supporting both SDEF and 4-bone LBS.
-pub const WGSL_MMD_SKINNING: &str = r#"
-struct RawVertex {
-    px: f32, py: f32, pz: f32,
-    nx: f32, ny: f32, nz: f32,
-    u: f32, v: f32,
-    tx: f32, ty: f32, tz: f32, tw: f32,
-};
-
-struct RawSkinWeights {
-    j01: u32,
-    j23: u32,
-    w0: f32,
-    w1: f32,
-    w2: f32,
-    w3: f32,
-};
-
-struct RawSdefVertex {
-    c_flag: vec4<f32>,
-    cr0_pad: vec4<f32>,
-    cr1_pad: vec4<f32>,
-};
-
-struct MmdSkinParams {
-    vertex_count: u32,
-    bone_count: u32,
-    has_sdef: u32,
-    _pad0: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: MmdSkinParams;
-@group(0) @binding(1) var<storage, read> src_vertices: array<RawVertex>;
-@group(0) @binding(2) var<storage, read> skin_weights: array<RawSkinWeights>;
-@group(0) @binding(3) var<storage, read> sdef_vertices: array<RawSdefVertex>;
-@group(0) @binding(4) var<storage, read> bone_matrices: array<mat4x4<f32>>;
-@group(0) @binding(5) var<storage, read> bone_world_quats: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> dst_vertices: array<RawVertex>;
-
-fn quat_slerp(q0_in: vec4<f32>, q1_in: vec4<f32>, t: f32) -> vec4<f32> {
-    var q0 = normalize(q0_in);
-    var q1 = normalize(q1_in);
-    var cos_theta = dot(q0, q1);
-    if (cos_theta < 0.0) {
-        q1 = -q1;
-        cos_theta = -cos_theta;
-    }
-    if (cos_theta > 0.9995) {
-        return normalize(mix(q0, q1, t));
-    }
-    let theta = acos(clamp(cos_theta, -1.0, 1.0));
-    let sin_theta = sin(theta);
-    let w0 = sin((1.0 - t) * theta) / sin_theta;
-    let w1 = sin(t * theta) / sin_theta;
-    return normalize(q0 * w0 + q1 * w1);
-}
-
-fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
-    let t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
-}
-
-@compute @workgroup_size(64)
-fn cs_mmd_skin(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= params.vertex_count) {
-        return;
-    }
-
-    let v = src_vertices[idx];
-    let sw = skin_weights[idx];
-    let max_bone = max(params.bone_count, 1u) - 1u;
-
-    let j0 = min(sw.j01 & 0xFFFFu, max_bone);
-    let j1 = min(sw.j01 >> 16u, max_bone);
-    let j2 = min(sw.j23 & 0xFFFFu, max_bone);
-    let j3 = min(sw.j23 >> 16u, max_bone);
-
-    let in_pos = vec3<f32>(v.px, v.py, v.pz);
-    let in_nor = vec3<f32>(v.nx, v.ny, v.nz);
-    let in_tan = vec3<f32>(v.tx, v.ty, v.tz);
-
-    var pos: vec3<f32>;
-    var n: vec3<f32>;
-    var t: vec3<f32>;
-
-    if (params.has_sdef != 0u && sdef_vertices[idx].c_flag.w > 0.5) {
-        let sdef = sdef_vertices[idx];
-        let w0 = sw.w0;
-        let w1 = 1.0 - w0;
-        let q = quat_slerp(bone_world_quats[j0], bone_world_quats[j1], w1);
-        let p0 = (bone_matrices[j0] * vec4<f32>(sdef.cr0_pad.xyz, 1.0)).xyz;
-        let p1 = (bone_matrices[j1] * vec4<f32>(sdef.cr1_pad.xyz, 1.0)).xyz;
-        pos = quat_rotate(q, in_pos - sdef.c_flag.xyz) + p0 * w0 + p1 * w1;
-        n = normalize(quat_rotate(q, in_nor));
-        t = normalize(quat_rotate(q, in_tan));
-    } else {
-        let m = bone_matrices[j0] * sw.w0
-            + bone_matrices[j1] * sw.w1
-            + bone_matrices[j2] * sw.w2
-            + bone_matrices[j3] * sw.w3;
-        pos = (m * vec4<f32>(in_pos, 1.0)).xyz;
-        let rot = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
-        n = normalize(rot * in_nor);
-        t = normalize(rot * in_tan);
-    }
-
-    dst_vertices[idx] = RawVertex(
-        pos.x, pos.y, pos.z,
-        n.x, n.y, n.z,
-        v.u, v.v,
-        t.x, t.y, t.z, v.tw,
-    );
-}
-"#;
-
-/// Shader IDs registered by [`register_mmd_shaders`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MmdShaders {
-    pub toon: ShaderId,
-    pub edge: ShaderId,
-    pub skinning: ShaderId,
-}
-
-/// Registers `mani::mmd_toon`, `mani::mmd_edge`, and `mani::mmd_skinning` in `registry`.
-pub fn register_mmd_shaders(registry: &mut ShaderRegistry) -> MmdShaders {
-    registry.register_module(SHADER_MMD_TOON, WGSL_MMD_TOON);
-    registry.register_module(SHADER_MMD_EDGE, WGSL_MMD_EDGE);
-    registry.register_module(SHADER_MMD_SKINNING, WGSL_MMD_SKINNING);
-    let toon = registry.register_source(SHADER_MMD_TOON, WGSL_MMD_TOON);
-    let edge = registry.register_source(SHADER_MMD_EDGE, WGSL_MMD_EDGE);
-    let skinning = registry.register_source(SHADER_MMD_SKINNING, WGSL_MMD_SKINNING);
-    MmdShaders {
-        toon,
-        edge,
-        skinning,
-    }
-}
-
-/// Generates a 1x256 RGBA8 fallback ramp matching MMD shared `toon01.bmp`..`toon10.bmp` (`index` in `0..10`).
+/// Generates a 1x256 RGBA8 fallback ramp matching MMD shared `toon01.bmp`..`toon10.bmp`
+/// (`index` in `0..10`).
 #[must_use]
 pub fn generate_shared_toon_rgba(index: u8) -> ([u8; 256 * 4], u32, u32) {
     // Shadow tint RGB and ramp transition center matching standard MMD shared toon ramps.
@@ -427,7 +261,7 @@ fn unit_f32_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// GPU uniform block for `mani::mmd_toon` and `mani::mmd_edge`.
+/// GPU uniform block for [`MmdToonMaterial`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct MmdToonUniforms {
@@ -437,7 +271,7 @@ pub struct MmdToonUniforms {
     pub edge_color: [f32; 4],
     /// XYZ: directional light direction (toward surface), W: edge extrusion width in meters.
     pub light_dir_edge_size: [f32; 4],
-    /// RGB: directional light color (default MMD light `[0.6, 0.6, 0.6]`), W: unused.
+    /// RGB: directional light color (default MMD light `[0.604, 0.604, 0.604]`), W: unused.
     pub light_color_pad: [f32; 4],
     /// `[sphere_mode, has_albedo_tex, has_toon_tex, has_sphere_tex]`.
     pub flags: [u32; 4],
@@ -454,7 +288,6 @@ const _: () = assert!(size_of::<MmdToonUniforms>() == 208);
 const DEFAULT_LIGHT_DIR: [f32; 3] = [-0.408_248_3, -0.816_496_6, -0.408_248_3];
 // Default MMD directional light color (154/255 ~= 0.604) balances diffuse + ambient.
 const DEFAULT_LIGHT_COLOR: [f32; 3] = [0.604, 0.604, 0.604];
-const MAX_TEXTURE_SLOTS: usize = 3;
 
 impl Default for MmdToonUniforms {
     fn default() -> Self {
@@ -486,88 +319,117 @@ impl Default for MmdToonUniforms {
     }
 }
 
-#[derive(Debug, Clone)]
-struct InlineTextureSlots {
-    slots: Option<[TextureSlot; MAX_TEXTURE_SLOTS]>,
-    len: usize,
-}
-
-impl InlineTextureSlots {
-    const fn new() -> Self {
-        Self {
-            slots: None,
-            len: 0,
-        }
+impl GpuData for MmdToonUniforms {
+    fn as_bytes(&self) -> &[u8] {
+        bytemuck::bytes_of(self)
     }
 
-    #[inline]
-    fn as_slice(&self) -> &[TextureSlot] {
-        match &self.slots {
-            Some(arr) => &arr[..self.len],
-            None => &[],
-        }
-    }
-
-    fn insert_or_replace(&mut self, slot: TextureSlot) {
-        match &mut self.slots {
-            None => {
-                self.slots = Some([slot; MAX_TEXTURE_SLOTS]);
-                self.len = 1;
-            }
-            Some(arr) => {
-                if let Some(existing) = arr[..self.len]
-                    .iter_mut()
-                    .find(|t| t.binding == slot.binding)
-                {
-                    *existing = slot;
-                    return;
-                }
-                if self.len < MAX_TEXTURE_SLOTS {
-                    arr[self.len] = slot;
-                    self.len += 1;
-                    arr[..self.len].sort_by_key(|t| t.binding);
-                }
-            }
-        }
+    fn byte_size(&self) -> usize {
+        size_of::<Self>()
     }
 }
 
-impl PartialEq for InlineTextureSlots {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+impl WgslStruct for MmdToonUniforms {
+    fn wgsl_struct_def(struct_name: &str) -> String {
+        format!(
+            "struct {struct_name} {{\n\
+             \tdiffuse_color: vec4<f32>,\n\
+             \tspecular_color_power: vec4<f32>,\n\
+             \tambient_color_pad: vec4<f32>,\n\
+             \tedge_color: vec4<f32>,\n\
+             \tlight_dir_edge_size: vec4<f32>,\n\
+             \tlight_color_pad: vec4<f32>,\n\
+             \tflags: vec4<u32>,\n\
+             \ttex_tint: vec4<f32>,\n\
+             \ttex_add_tint: vec4<f32>,\n\
+             \tsphere_tint: vec4<f32>,\n\
+             \tsphere_add_tint: vec4<f32>,\n\
+             \ttoon_tint: vec4<f32>,\n\
+             \ttoon_add_tint: vec4<f32>,\n\
+             }};"
+        )
     }
 }
 
-/// MMD toon material implementing [`mani_shader::Material`] without modifying `PbrMaterial`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MmdToonTextures {
+    albedo: Option<TextureHandle>,
+    toon: Option<TextureHandle>,
+    sphere: Option<TextureHandle>,
+}
+
+/// MMD toon material implementing [`RenderableMaterialTrait`] for `myth_render`.
+#[derive(Debug)]
 pub struct MmdToonMaterial {
-    shader_id: ShaderId,
-    uniforms: MmdToonUniforms,
-    textures: InlineTextureSlots,
-    blend_mode: BlendMode,
-    cull_mode: Option<wgpu::Face>,
+    publication: MaterialPublicationGate,
+    version: AtomicU64,
+    uniforms: CpuBuffer<MmdToonUniforms>,
+    settings: RwLock<MaterialSettings>,
+    textures: RwLock<MmdToonTextures>,
+}
+
+impl Default for MmdToonMaterial {
+    fn default() -> Self {
+        Self::from_uniforms(MmdToonUniforms::default(), MaterialSettings::default())
+    }
+}
+
+impl Clone for MmdToonMaterial {
+    fn clone(&self) -> Self {
+        let _read = self.publication.read();
+        let uniforms = self.uniforms.clone();
+        let settings = *self.read_settings();
+        let textures = *self.read_textures();
+        Self {
+            publication: MaterialPublicationGate::new(),
+            version: AtomicU64::new(0),
+            uniforms,
+            settings: RwLock::new(settings),
+            textures: RwLock::new(textures),
+        }
+    }
 }
 
 impl MmdToonMaterial {
-    /// Creates a toon material from PMX sidecar data and a registered `mani::mmd_toon` shader ID.
+    /// Creates a toon material from explicit uniform data and render settings.
     #[must_use]
-    pub fn from_pmx_material(shader_id: ShaderId, mat: &MmdMaterial) -> Self {
+    pub fn from_uniforms(uniforms: MmdToonUniforms, settings: MaterialSettings) -> Self {
+        Self {
+            publication: MaterialPublicationGate::new(),
+            version: AtomicU64::new(0),
+            uniforms: CpuBuffer::new(
+                uniforms,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                Some("MmdToonUniforms"),
+            ),
+            settings: RwLock::new(settings),
+            textures: RwLock::new(MmdToonTextures::default()),
+        }
+    }
+
+    /// Creates a toon material from parsed PMX material metadata.
+    #[must_use]
+    pub fn from_pmx_material(mat: &MmdMaterial) -> Self {
         let sphere_mode_flag = match mat.sphere_mode {
             MmdSphereMode::None | MmdSphereMode::SubTexture => 0u32,
             MmdSphereMode::Multiply => 1u32,
             MmdSphereMode::Add => 2u32,
         };
-        let blend_mode = if mat.diffuse[3] < 0.999 {
-            BlendMode::AlphaStraight
-        } else {
-            BlendMode::Opaque
+        let is_transparent = mat.diffuse[3] < 0.999;
+        let settings = MaterialSettings {
+            alpha_mode: if is_transparent {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
+            depth_write: !is_transparent,
+            side: if mat.double_sided {
+                Side::Double
+            } else {
+                Side::Front
+            },
+            ..MaterialSettings::default()
         };
-        let cull_mode = if mat.double_sided {
-            None
-        } else {
-            Some(wgpu::Face::Back)
-        };
-
         let edge_size = if mat.draw_edge && mat.edge_size_meters > 0.0 && mat.edge_color[3] > 0.0 {
             mat.edge_size_meters
         } else {
@@ -596,152 +458,429 @@ impl MmdToonMaterial {
                 0.0,
             ],
             flags: [sphere_mode_flag, 0, 0, 0],
-            tex_tint: [1.0, 1.0, 1.0, 1.0],
-            tex_add_tint: [0.0, 0.0, 0.0, 0.0],
-            sphere_tint: [1.0, 1.0, 1.0, 1.0],
-            sphere_add_tint: [0.0, 0.0, 0.0, 0.0],
-            toon_tint: [1.0, 1.0, 1.0, 1.0],
-            toon_add_tint: [0.0, 0.0, 0.0, 0.0],
+            ..MmdToonUniforms::default()
         };
-
-        Self {
-            shader_id,
-            uniforms,
-            textures: InlineTextureSlots::new(),
-            blend_mode,
-            cull_mode,
-        }
+        Self::from_uniforms(uniforms, settings)
     }
 
-    /// Updates GPU uniforms and blend mode from an evaluated [`MmdMaterialOverride`].
-    pub fn apply_override(&mut self, base: &MmdMaterial, ov: &MmdMaterialOverride) {
-        self.uniforms.diffuse_color = ov.diffuse;
-        self.uniforms.specular_color_power = [
-            ov.specular[0],
-            ov.specular[1],
-            ov.specular[2],
-            ov.specular_power.max(1.0),
-        ];
-        self.uniforms.ambient_color_pad = [ov.ambient[0], ov.ambient[1], ov.ambient[2], 0.0];
-        self.uniforms.edge_color = ov.edge_color;
-        self.uniforms.light_dir_edge_size[3] =
-            if base.draw_edge && ov.edge_size_meters > 0.0 && ov.edge_color[3] > 0.0 {
-                ov.edge_size_meters
-            } else {
-                0.0
-            };
-        self.uniforms.tex_tint = ov.tex_tint;
-        self.uniforms.tex_add_tint = ov.tex_add_tint;
-        self.uniforms.sphere_tint = ov.sphere_tint;
-        self.uniforms.sphere_add_tint = ov.sphere_add_tint;
-        self.uniforms.toon_tint = ov.toon_tint;
-        self.uniforms.toon_add_tint = ov.toon_add_tint;
-        self.blend_mode = if ov.diffuse[3] < 0.999 {
-            BlendMode::AlphaStraight
+    /// Wraps this custom material in a `myth_resources::Material`.
+    #[must_use]
+    pub fn into_material(self) -> Material {
+        Material::new_custom(self)
+    }
+
+    /// Returns a copy of the current GPU uniforms.
+    #[must_use]
+    pub fn uniforms(&self) -> MmdToonUniforms {
+        *self.uniforms.read()
+    }
+
+    /// Updates GPU uniforms and alpha settings from an evaluated [`MmdMaterialOverride`].
+    pub fn apply_override(&self, base: &MmdMaterial, ov: &MmdMaterialOverride) {
+        let publication = self.publication.write();
+        {
+            let mut u = self.uniforms.write_checked();
+            u.diffuse_color = ov.diffuse;
+            u.specular_color_power = [
+                ov.specular[0],
+                ov.specular[1],
+                ov.specular[2],
+                ov.specular_power.max(1.0),
+            ];
+            u.ambient_color_pad = [ov.ambient[0], ov.ambient[1], ov.ambient[2], 0.0];
+            u.edge_color = ov.edge_color;
+            u.light_dir_edge_size[3] =
+                if base.draw_edge && ov.edge_size_meters > 0.0 && ov.edge_color[3] > 0.0 {
+                    ov.edge_size_meters
+                } else {
+                    0.0
+                };
+            u.tex_tint = ov.tex_tint;
+            u.tex_add_tint = ov.tex_add_tint;
+            u.sphere_tint = ov.sphere_tint;
+            u.sphere_add_tint = ov.sphere_add_tint;
+            u.toon_tint = ov.toon_tint;
+            u.toon_add_tint = ov.toon_add_tint;
+        }
+        let is_transparent = ov.diffuse[3] < 0.999;
+        let next_alpha = if is_transparent {
+            AlphaMode::Blend
         } else {
-            BlendMode::Opaque
+            AlphaMode::Opaque
         };
+        let next_depth_write = !is_transparent;
+        let settings_changed = {
+            let mut settings = self.write_settings();
+            let changed =
+                settings.alpha_mode != next_alpha || settings.depth_write != next_depth_write;
+            settings.alpha_mode = next_alpha;
+            settings.depth_write = next_depth_write;
+            changed
+        };
+        if settings_changed {
+            publication.publish_epoch(&self.version);
+        }
     }
 
     /// Sets the directional light color (non-negative finite RGB).
-    pub fn set_light_color(&mut self, color: Vec3) {
-        if color.is_finite() {
-            self.uniforms.light_color_pad[0] = color.x.max(0.0);
-            self.uniforms.light_color_pad[1] = color.y.max(0.0);
-            self.uniforms.light_color_pad[2] = color.z.max(0.0);
+    pub fn set_light_color(&self, color: Vec3) {
+        if !color.is_finite() {
+            return;
         }
+        let _publication = self.publication.write();
+        let mut u = self.uniforms.write_checked();
+        u.light_color_pad[0] = color.x.max(0.0);
+        u.light_color_pad[1] = color.y.max(0.0);
+        u.light_color_pad[2] = color.z.max(0.0);
     }
 
     /// Sets the directional light direction (normalized; falls back to downward if zero).
-    pub fn set_light_direction(&mut self, dir: Vec3) {
+    pub fn set_light_direction(&self, dir: Vec3) {
         let n = dir.try_normalize().unwrap_or(Vec3::NEG_Y);
-        self.uniforms.light_dir_edge_size[0] = n.x;
-        self.uniforms.light_dir_edge_size[1] = n.y;
-        self.uniforms.light_dir_edge_size[2] = n.z;
+        let _publication = self.publication.write();
+        let mut u = self.uniforms.write_checked();
+        u.light_dir_edge_size[0] = n.x;
+        u.light_dir_edge_size[1] = n.y;
+        u.light_dir_edge_size[2] = n.z;
     }
 
-    /// Attaches or replaces a texture slot (`1`: albedo, `2`: toon, `3`: sphere).
-    pub fn set_texture_slot(&mut self, slot: TextureSlot) {
-        self.textures.insert_or_replace(slot);
-        match slot.binding {
-            1 => self.uniforms.flags[1] = 1,
-            2 => self.uniforms.flags[2] = 1,
-            3 => self.uniforms.flags[3] = 1,
-            _ => {}
+    /// Assigns or clears the albedo texture handle.
+    pub fn set_albedo_map(&self, handle: Option<TextureHandle>) {
+        let publication = self.publication.write();
+        let changed = {
+            let mut textures = self.write_textures();
+            let changed = textures.albedo != handle;
+            textures.albedo = handle;
+            changed
+        };
+        {
+            let mut u = self.uniforms.write_checked();
+            u.flags[1] = u32::from(handle.is_some());
+        }
+        if changed {
+            publication.publish_epoch(&self.version);
         }
     }
 
-    pub fn set_blend_mode(&mut self, blend_mode: BlendMode) {
-        self.blend_mode = blend_mode;
+    /// Assigns or clears the toon ramp texture handle.
+    pub fn set_toon_map(&self, handle: Option<TextureHandle>) {
+        let publication = self.publication.write();
+        let changed = {
+            let mut textures = self.write_textures();
+            let changed = textures.toon != handle;
+            textures.toon = handle;
+            changed
+        };
+        {
+            let mut u = self.uniforms.write_checked();
+            u.flags[2] = u32::from(handle.is_some());
+        }
+        if changed {
+            publication.publish_epoch(&self.version);
+        }
     }
 
-    pub fn set_cull_mode(&mut self, cull_mode: Option<wgpu::Face>) {
-        self.cull_mode = cull_mode;
+    /// Assigns or clears the sphere environment map texture handle.
+    pub fn set_sphere_map(&self, handle: Option<TextureHandle>) {
+        let publication = self.publication.write();
+        let changed = {
+            let mut textures = self.write_textures();
+            let changed = textures.sphere != handle;
+            textures.sphere = handle;
+            changed
+        };
+        {
+            let mut u = self.uniforms.write_checked();
+            u.flags[3] = u32::from(handle.is_some());
+        }
+        if changed {
+            publication.publish_epoch(&self.version);
+        }
+    }
+
+    #[must_use]
+    pub fn albedo_map(&self) -> Option<TextureHandle> {
+        self.read_textures().albedo
+    }
+
+    #[must_use]
+    pub fn toon_map(&self) -> Option<TextureHandle> {
+        self.read_textures().toon
+    }
+
+    #[must_use]
+    pub fn sphere_map(&self) -> Option<TextureHandle> {
+        self.read_textures().sphere
+    }
+
+    /// Updates face culling mode and publishes a pipeline epoch when changed.
+    pub fn set_side(&self, side: Side) {
+        let publication = self.publication.write();
+        let changed = {
+            let mut settings = self.write_settings();
+            let changed = settings.side != side;
+            settings.side = side;
+            changed
+        };
+        if changed {
+            publication.publish_epoch(&self.version);
+        }
+    }
+
+    /// Updates alpha blending mode and publishes a pipeline epoch when changed.
+    pub fn set_alpha_mode(&self, alpha_mode: AlphaMode) {
+        let publication = self.publication.write();
+        let changed = {
+            let mut settings = self.write_settings();
+            let changed = settings.alpha_mode != alpha_mode;
+            settings.alpha_mode = alpha_mode;
+            changed
+        };
+        if changed {
+            publication.publish_epoch(&self.version);
+        }
+    }
+
+    fn read_settings(&self) -> std::sync::RwLockReadGuard<'_, MaterialSettings> {
+        self.settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_settings(&self) -> std::sync::RwLockWriteGuard<'_, MaterialSettings> {
+        self.settings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn read_textures(&self) -> std::sync::RwLockReadGuard<'_, MmdToonTextures> {
+        self.textures
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_textures(&self) -> std::sync::RwLockWriteGuard<'_, MmdToonTextures> {
+        self.textures
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-impl Material for MmdToonMaterial {
-    type Uniforms = MmdToonUniforms;
+impl From<MmdToonMaterial> for Material {
+    fn from(material: MmdToonMaterial) -> Self {
+        material.into_material()
+    }
+}
 
-    #[inline]
-    fn shader_id(&self) -> ShaderId {
-        self.shader_id
+impl MaterialTrait for MmdToonMaterial {
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 
-    #[inline]
-    fn uniforms(&self) -> Self::Uniforms {
-        self.uniforms
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl RenderableMaterialTrait for MmdToonMaterial {
+    fn shader_name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(SHADER_MMD_TOON)
     }
 
-    #[inline]
-    fn textures(&self) -> &[TextureSlot] {
-        self.textures.as_slice()
+    fn shader_template(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(WGSL_MMD_TOON_BODY))
     }
 
-    #[inline]
-    fn blend_mode(&self) -> BlendMode {
-        self.blend_mode
+    fn shader_template_mode(&self) -> ShaderTemplateMode {
+        ShaderTemplateMode::MaterialBody
     }
 
-    #[inline]
-    fn cull_mode(&self) -> Option<wgpu::Face> {
-        self.cull_mode
+    fn supports_extracted_rendering(&self) -> bool {
+        true
+    }
+
+    fn publication_gate(&self) -> &MaterialPublicationGate {
+        &self.publication
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn shader_defines(&self) -> ShaderDefines {
+        let mut defines = ShaderDefines::new();
+        self.read_settings().generate_shader_defines(&mut defines);
+        let textures = *self.read_textures();
+        if textures.albedo.is_some() {
+            defines.set("HAS_ALBEDO_MAP", "1");
+        }
+        if textures.toon.is_some() {
+            defines.set("HAS_TOON_MAP", "1");
+        }
+        if textures.sphere.is_some() {
+            defines.set("HAS_SPHERE_MAP", "1");
+        }
+        defines
+    }
+
+    fn settings(&self) -> MaterialSettings {
+        *self.read_settings()
+    }
+
+    fn visit_textures(&self, visitor: &mut dyn FnMut(&TextureSource)) {
+        let textures = *self.read_textures();
+        for handle in [textures.albedo, textures.toon, textures.sphere]
+            .into_iter()
+            .flatten()
+        {
+            visitor(&TextureSource::Asset(handle));
+        }
+    }
+
+    fn define_bindings<'a>(&'a self, builder: &mut ResourceBuilder<'a>) {
+        builder.add_uniform(
+            "material",
+            &self.uniforms,
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        );
+        let textures = *self.read_textures();
+        for (name, handle) in [
+            ("albedo_map", textures.albedo),
+            ("toon_map", textures.toon),
+            ("sphere_map", textures.sphere),
+        ] {
+            if let Some(handle) = handle {
+                builder.add_texture(
+                    name,
+                    Some(handle),
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D2,
+                    wgpu::ShaderStages::FRAGMENT,
+                );
+            }
+        }
+    }
+
+    fn uniform_buffer(&self) -> BufferRef {
+        self.uniforms.handle()
+    }
+
+    fn with_uniform_bytes(&self, f: &mut dyn FnMut(&[u8])) {
+        f(self.uniforms.read().as_bytes());
+    }
+
+    fn canonical_binding_stamp(&self) -> Option<CanonicalMaterialBindingStamp> {
+        Some(CanonicalMaterialBindingStamp {
+            topology_epoch: self.version(),
+            uniform: self.uniforms.stamp(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use myth_render::pipeline::shader_gen::{ShaderCompilationOptions, ShaderGenerator};
+    use myth_resources::uniforms::{
+        DynamicModelUniforms, EnvironmentUniforms, RenderStateUniforms, scene_lighting_structs_wgsl,
+    };
+
+    fn compile_toon_variant(material: &MmdToonMaterial, skinned: bool) -> String {
+        let mut options = ShaderCompilationOptions::new();
+        options.defines_mut().merge(&material.shader_defines());
+        options.add_define("HAS_NORMAL", "1");
+        options.add_define("HAS_UV", "1");
+
+        let mut vertex_fields = String::from(
+            "@location(0) position: vec3<f32>,\n\
+             @location(1) normal: vec3<f32>,\n\
+             @location(2) uv: vec2<f32>,\n",
+        );
+        let mut model_bindings =
+            String::from("@group(2) @binding(0) var<uniform> u_model: Model;\n");
+        if skinned {
+            options.add_define("HAS_SKINNING", "1");
+            options.add_define("SUPPORT_SKINNING", "1");
+            vertex_fields.push_str(
+                "@location(3) joints: vec4<u32>,\n\
+                 @location(4) weights: vec4<f32>,\n",
+            );
+            model_bindings.push_str(
+                "@group(2) @binding(1) var<storage, read> st_skins: array<mat4x4<f32>>;\n",
+            );
+        }
+
+        options.inject_code(
+            "vertex_input_code",
+            format!("struct VertexInput {{\n{vertex_fields}}};"),
+        );
+
+        let mut builder = ResourceBuilder::new();
+        material.define_bindings(&mut builder);
+        let material_bindings = builder.generate_wgsl(1);
+
+        options.inject_code(
+            "binding_code",
+            format!(
+                "{}\n{}\n{}\n\
+                 @group(0) @binding(0) var<uniform> u_render_state: RenderState;\n\
+                 @group(0) @binding(1) var<uniform> u_environment: Environment;\n\
+                 {}\n\
+                 {}",
+                RenderStateUniforms::wgsl_struct_def("RenderState"),
+                EnvironmentUniforms::wgsl_struct_def("Environment"),
+                DynamicModelUniforms::wgsl_struct_def("Model"),
+                material_bindings,
+                model_bindings,
+            ),
+        );
+        options.inject_code("scene_lighting_structs", scene_lighting_structs_wgsl());
+
+        let template = material
+            .shader_template()
+            .expect("mmd toon material embeds shader body");
+        ShaderGenerator::generate_material_shader(
+            material.shader_name().as_ref(),
+            template.as_ref(),
+            &options,
+        )
+    }
+
+    fn validate_wgsl(source: &str) {
+        let module = wgpu::naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|err| panic!("wgsl parse failed: {}", err.emit_to_string(source)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|err| panic!("wgsl validation failed: {err}"));
+    }
 
     #[test]
-    fn mmd_toon_edge_and_skinning_wgsl_validate_with_naga() {
-        let mut registry = ShaderRegistry::new();
-        let shaders = register_mmd_shaders(&mut registry);
+    fn toon_material_body_validates_with_naga_across_texture_and_skinning_variants() {
+        let mat = MmdToonMaterial::default();
+        validate_wgsl(&compile_toon_variant(&mat, false));
+        validate_wgsl(&compile_toon_variant(&mat, true));
 
-        let toon = registry.compile(shaders.toon, &[]).unwrap();
-        assert_eq!(toon.reflection.entry_points.len(), 2);
-
-        let edge = registry.compile(shaders.edge, &[]).unwrap();
-        assert_eq!(edge.reflection.entry_points.len(), 2);
-
-        let skinning = registry.compile(shaders.skinning, &[]).unwrap();
-        assert_eq!(skinning.reflection.entry_points.len(), 1);
+        mat.set_albedo_map(Some(TextureHandle::system_reserved(1)));
+        mat.set_toon_map(Some(TextureHandle::system_reserved(2)));
+        mat.set_sphere_map(Some(TextureHandle::system_reserved(3)));
+        validate_wgsl(&compile_toon_variant(&mat, false));
+        validate_wgsl(&compile_toon_variant(&mat, true));
     }
 
     #[test]
     fn shared_toon_ramps_transition_from_lit_top_to_shadow_bottom() {
         let (pixels, w, h) = generate_shared_toon_rgba(0);
         assert_eq!((w, h), (1, 256));
-        // Top texel (v=0, lit) is white; bottom texel (v=1, shadow) is darker.
         assert_eq!(&pixels[0..4], &[255, 255, 255, 255]);
         assert!(pixels[255 * 4] < 210);
         assert_eq!(pixels[255 * 4 + 3], 255);
     }
 
     #[test]
-    fn toon_material_apply_override_updates_tints_blend_and_edge() {
-        let mut registry = ShaderRegistry::new();
-        let shaders = register_mmd_shaders(&mut registry);
+    fn toon_material_publication_gate_and_override_behave_per_myth_protocol() {
         let base = MmdMaterial {
             name: "mat".to_owned(),
             diffuse: [1.0, 1.0, 1.0, 1.0],
@@ -756,14 +895,23 @@ mod tests {
             edge_size_meters: 0.0,
             albedo_texture: None,
             sphere_texture: None,
-            sphere_mode: MmdSphereMode::None,
+            sphere_mode: MmdSphereMode::Multiply,
             toon_texture: None,
             shared_toon_index: None,
         };
 
-        let mut mat = MmdToonMaterial::from_pmx_material(shaders.toon, &base);
-        assert_eq!(mat.blend_mode(), BlendMode::Opaque);
-        assert_eq!(mat.uniforms().light_dir_edge_size[3], 0.0);
+        let mat = MmdToonMaterial::from_pmx_material(&base);
+        assert_eq!(mat.shader_template_mode(), ShaderTemplateMode::MaterialBody);
+        assert_eq!(mat.settings().alpha_mode, AlphaMode::Opaque);
+        assert_eq!(mat.settings().side, Side::Front);
+        assert_eq!(mat.uniforms().flags[0], 1);
+        assert_eq!(mat.version(), 0);
+
+        let cloned = mat.clone();
+        let writer = mat.publication_gate().write();
+        assert!(mat.publication_gate().try_read().is_none());
+        assert!(cloned.publication_gate().try_read().is_some());
+        drop(writer);
 
         let ov = MmdMaterialOverride {
             diffuse: [0.8, 0.7, 0.6, 0.5],
@@ -781,13 +929,16 @@ mod tests {
         };
         mat.apply_override(&base, &ov);
 
-        assert_eq!(mat.blend_mode(), BlendMode::AlphaStraight);
+        assert_eq!(mat.settings().alpha_mode, AlphaMode::Blend);
+        assert!(!mat.settings().depth_write);
+        assert_eq!(mat.version(), 1);
         assert_eq!(mat.uniforms().tex_tint, ov.tex_tint);
-        assert_eq!(mat.uniforms().tex_add_tint, ov.tex_add_tint);
-        assert_eq!(mat.uniforms().sphere_tint, ov.sphere_tint);
-        assert_eq!(mat.uniforms().sphere_add_tint, ov.sphere_add_tint);
-        assert_eq!(mat.uniforms().toon_tint, ov.toon_tint);
-        assert_eq!(mat.uniforms().toon_add_tint, ov.toon_add_tint);
         assert!((mat.uniforms().light_dir_edge_size[3] - 0.005).abs() < 1e-6);
+
+        let stamp_before = mat.canonical_binding_stamp().expect("canonical stamp");
+        mat.set_albedo_map(Some(TextureHandle::system_reserved(9)));
+        let stamp_after = mat.canonical_binding_stamp().expect("canonical stamp");
+        assert_eq!(stamp_after.topology_epoch, stamp_before.topology_epoch + 1);
+        assert!(mat.shader_defines().get("HAS_ALBEDO_MAP").is_some());
     }
 }

@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Errors returned by `mani-mmd` loading, animation, physics, and shader operations.
+/// Errors returned by `mani-mmd` loading, animation, physics, and render bridge operations.
 #[derive(Debug, Error)]
 pub enum MmdError {
     #[error("i/o error: {0}")]
@@ -18,6 +18,6 @@ pub enum MmdError {
     #[error("failed to build bullet physics world: {0}")]
     PhysicsBuild(String),
 
-    #[error("shader error: {0}")]
-    Shader(#[from] mani_shader::ShaderError),
+    #[error("invalid PMX geometry: {0}")]
+    InvalidGeometry(String),
 }

@@ -488,9 +488,7 @@ impl ShaderMaterialContract {
             (
                 Self {
                     shader_name: material.shader_name().into_owned(),
-                    shader_source: material
-                        .shader_template()
-                        .map(std::borrow::Cow::into_owned),
+                    shader_source: material.shader_template().map(std::borrow::Cow::into_owned),
                     template_mode: match material.shader_template_mode() {
                         ShaderTemplateMode::Template => ShaderTemplateDocument::Template,
                         ShaderTemplateMode::MaterialBody => ShaderTemplateDocument::MaterialBody,
