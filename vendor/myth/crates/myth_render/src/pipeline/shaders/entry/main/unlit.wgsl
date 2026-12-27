@@ -120,6 +120,9 @@ fn fs_main(varyings: VertexOutput) -> FragmentOutput {
     // Keep existing non-mask Unlit shading while sharing mask coverage with
     // depth and shadow passes. Broader Unlit color/opacity changes are separate.
     var diffuse_color = u_material.color;
+    $$ if HAS_COLOR
+    diffuse_color *= varyings.color;
+    $$ endif
     $$ if HAS_MAP
     diffuse_color *= textureSample(t_map, s_map, varyings.map_uv);
     $$ endif
