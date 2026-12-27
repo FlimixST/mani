@@ -63,25 +63,15 @@ impl GpuGeometry {
         self.storage != GeometryStorage::Live
     }
 
-    pub(super) fn extracted_morph_buffers(
+    pub(super) fn cached_extracted_morph_buffers(&self) -> Option<Arc<[Option<BufferRef>; 3]>> {
+        self.extracted_morph_buffers.as_ref().map(Arc::clone)
+    }
+
+    pub(super) fn set_extracted_morph_buffers(
         &mut self,
-        geometry: &Geometry,
-    ) -> Arc<[Option<BufferRef>; 3]> {
-        let buffers = self.extracted_morph_buffers.get_or_insert_with(|| {
-            let storage = |data: &[u8]| {
-                BufferRef::from_bytes(
-                    data,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    Some("Extracted morph storage"),
-                )
-            };
-            Arc::new([
-                geometry.morph_position_bytes().map(storage),
-                geometry.morph_normal_bytes().map(storage),
-                geometry.morph_tangent_bytes().map(storage),
-            ])
-        });
-        Arc::clone(buffers)
+        buffers: Arc<[Option<BufferRef>; 3]>,
+    ) {
+        self.extracted_morph_buffers = Some(buffers);
     }
 
     #[cfg(feature = "terrain")]

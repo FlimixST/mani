@@ -5,7 +5,7 @@ mod terrain;
 
 #[cfg(feature = "rdg_bench_support")]
 use crate::graph::core::RdgGlobalBufferUploadSnapshot;
-use std::{mem::size_of, num::NonZeroU32};
+use std::{mem::size_of, num::NonZeroU32, sync::Arc};
 
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use slotmap::{SecondaryMap, SparseSecondaryMap};
@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 
 use myth_assets::{GeometryHandle, ImageHandle, MaterialHandle, TextureHandle};
 use myth_resources::buffer::{BufferRef, CpuBufferStamp};
+use myth_resources::geometry::Geometry;
 use myth_resources::image::Image;
 use myth_resources::texture::{Texture, TextureSampler};
 
@@ -312,6 +313,8 @@ pub(crate) struct GpuResourceStore {
     gpu_buffers: slotmap::SlotMap<GpuBufferHandle, GpuBuffer>,
     /// Reverse index: CPU-side buffer ID -> SlotMap handle.
     buffer_index: FxHashMap<u64, GpuBufferHandle>,
+    /// Deduplicates extracted morph storage buffers shared across submeshes.
+    extracted_morph_buffers: FxHashMap<(u64, u64, usize), BufferRef>,
     /// Benchmark/test visibility for the cached-handle materialization route.
     #[cfg(any(test, feature = "rdg_bench_support"))]
     hinted_buffer_write_hits: u64,
@@ -344,11 +347,68 @@ impl GpuResourceStore {
             texture_bindings: SecondaryMap::new(),
             gpu_buffers,
             buffer_index,
+            extracted_morph_buffers: FxHashMap::default(),
             #[cfg(any(test, feature = "rdg_bench_support"))]
             hinted_buffer_write_hits: 0,
             pending_mipmap_requests: Vec::new(),
             pending_mipmap_indices: FxHashMap::default(),
         }
+    }
+
+    pub(super) fn extracted_morph_buffers_for(
+        &mut self,
+        handle: GeometryHandle,
+        geometry: &Geometry,
+    ) -> Arc<[Option<BufferRef>; 3]> {
+        if let Some(cached) = self
+            .gpu_geometries
+            .get(handle)
+            .and_then(GpuGeometry::cached_extracted_morph_buffers)
+        {
+            return cached;
+        }
+        let buffers = Arc::new([
+            geometry.morph_position_bytes().map(|data| {
+                self.intern_extracted_morph_buffer(geometry.morph_position_buffer.as_ref(), data)
+            }),
+            geometry.morph_normal_bytes().map(|data| {
+                self.intern_extracted_morph_buffer(geometry.morph_normal_buffer.as_ref(), data)
+            }),
+            geometry.morph_tangent_bytes().map(|data| {
+                self.intern_extracted_morph_buffer(geometry.morph_tangent_buffer.as_ref(), data)
+            }),
+        ]);
+        if let Some(gpu) = self.gpu_geometries.get_mut(handle) {
+            gpu.set_extracted_morph_buffers(Arc::clone(&buffers));
+        }
+        buffers
+    }
+
+    fn intern_extracted_morph_buffer(
+        &mut self,
+        source: Option<&BufferRef>,
+        data: &[u8],
+    ) -> BufferRef {
+        if let Some(src) = source {
+            // Key by (id, version, len) so shared submeshes reuse one GPU buffer while
+            // bumped-version revisions stay isolated from earlier extracted snapshots.
+            let key = (src.id(), src.version, data.len());
+            if let Some(existing) = self.extracted_morph_buffers.get(&key) {
+                return existing.clone();
+            }
+            let extracted = BufferRef::from_bytes(
+                data,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                Some("Extracted morph storage"),
+            );
+            self.extracted_morph_buffers.insert(key, extracted.clone());
+            return extracted;
+        }
+        BufferRef::from_bytes(
+            data,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            Some("Extracted morph storage"),
+        )
     }
 
     pub(super) fn queue_mipmap_request(&mut self, request: MipmapRequest) {
@@ -1455,6 +1515,8 @@ impl GpuResourceStore {
         });
         self.buffer_index
             .retain(|_, h| self.gpu_buffers.contains_key(*h));
+        self.extracted_morph_buffers
+            .retain(|_, buf| self.buffer_index.contains_key(&buf.id()));
         let stale_textures: Vec<_> = self
             .texture_image_leases
             .iter()

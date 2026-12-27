@@ -184,16 +184,21 @@ impl ResourceManager {
         if has_morph_targets {
             self.ensure_buffer(morph?);
         }
-        let gpu = self.resources.geometry_mut(geometry_handle)?;
-        if (gpu.asset_version, gpu.asset_identity)
-            != (geometry_asset_version, geometry_asset_identity)
-            || gpu.version != geometry.structure_version()
-        {
-            return None;
-        }
+        let owns_morph_storage = {
+            let gpu = self.resources.geometry(geometry_handle)?;
+            if (gpu.asset_version, gpu.asset_identity)
+                != (geometry_asset_version, geometry_asset_identity)
+                || gpu.version != geometry.structure_version()
+            {
+                return None;
+            }
+            gpu.owns_morph_storage()
+        };
 
-        let buffers = (has_morph_targets && gpu.owns_morph_storage())
-            .then(|| gpu.extracted_morph_buffers(geometry));
+        let buffers = (has_morph_targets && owns_morph_storage).then(|| {
+            self.resources
+                .extracted_morph_buffers_for(geometry_handle, geometry)
+        });
         Some(self.prepare_object_bindings_id(skeleton, morph, geometry, buffers.as_deref()))
     }
 
