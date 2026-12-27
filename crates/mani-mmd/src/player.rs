@@ -19,13 +19,41 @@ pub const MMD_FPS: f32 = 30.0;
 #[derive(Debug, Clone)]
 pub struct MmdClip {
     inner: AnimationClip,
+    visibility_keys: Vec<(f32, bool)>,
 }
 
 impl MmdClip {
     #[inline]
     #[must_use]
-    pub(crate) fn from_runtime_clip(inner: AnimationClip) -> Self {
-        Self { inner }
+    pub(crate) fn from_runtime_clip(
+        inner: AnimationClip,
+        mut visibility_keys: Vec<(f32, bool)>,
+    ) -> Self {
+        visibility_keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self {
+            inner,
+            visibility_keys,
+        }
+    }
+
+    /// Samples VMD model visibility at `frame` using step interpolation.
+    ///
+    /// Returns the last keyframe with `key_frame <= frame`, or `true` when no
+    /// visibility keys exist, `frame` is before the first key, or `frame` is non-finite.
+    #[inline]
+    #[must_use]
+    pub fn sample_visible(&self, frame: f32) -> bool {
+        if self.visibility_keys.is_empty() || !frame.is_finite() {
+            return true;
+        }
+        let idx = self
+            .visibility_keys
+            .partition_point(|&(key_frame, _)| key_frame <= frame);
+        if idx == 0 {
+            true
+        } else {
+            self.visibility_keys[idx - 1].1
+        }
     }
 
     #[inline]
@@ -329,5 +357,32 @@ impl MmdPlayer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_visible_step_interpolates_sorted_and_duplicate_keys() {
+        let empty = MmdClip::from_runtime_clip(AnimationClip::new(Vec::new()), vec![]);
+        assert!(empty.sample_visible(0.0));
+        assert!(empty.sample_visible(120.0));
+
+        // Unsorted keys with duplicate frame 30; last key at frame 30 must win.
+        let clip = MmdClip::from_runtime_clip(
+            AnimationClip::new(Vec::new()),
+            vec![(60.0, true), (10.0, false), (30.0, true), (30.0, false)],
+        );
+        assert!(clip.sample_visible(0.0));
+        assert!(clip.sample_visible(9.99));
+        assert!(!clip.sample_visible(10.0));
+        assert!(!clip.sample_visible(29.5));
+        assert!(!clip.sample_visible(30.0));
+        assert!(!clip.sample_visible(59.9));
+        assert!(clip.sample_visible(60.0));
+        assert!(clip.sample_visible(1000.0));
+        assert!(clip.sample_visible(f32::NAN));
     }
 }

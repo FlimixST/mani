@@ -33,6 +33,16 @@ $$ endif
 {$ include 'modules/geometry/morphing' $}
 {$ include 'modules/geometry/skinning' $}
 
+@group(3) @binding(6) var<uniform> u_local_light_buffer_metadata: LightBufferMetadata;
+@group(3) @binding(7) var<storage, read> st_local_lights: array<Struct_lights>;
+$$ if USE_CLUSTERED_SHADING is defined
+@group(3) @binding(8) var<uniform> u_clustered_lighting: ClusteredLightingParams;
+@group(3) @binding(9) var<storage, read> st_cluster_records: array<ClusterRecord>;
+@group(3) @binding(10) var<storage, read> st_cluster_light_indices: array<u32>;
+$$ endif
+
+const MMD_RECIPROCAL_PI: f32 = 0.3183098861837907;
+
 fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let len_sq = dot(v, v);
     if (len_sq > 1e-12) {
@@ -49,6 +59,82 @@ fn mmd_tex_mul(tex_rgb: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
 fn mmd_tex_add(tex_rgb: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
     let ret = tex_rgb + (tex_rgb - vec3<f32>(1.0)) * factor.a;
     return clamp(ret, vec3<f32>(0.0), vec3<f32>(1.0)) + factor.rgb;
+}
+
+fn mmd_distance_attenuation(
+    light_distance: f32,
+    cutoff_distance: f32,
+    decay_exponent: f32,
+) -> f32 {
+    var falloff = 1.0 / max(pow(max(light_distance, 1e-4), decay_exponent), 0.01);
+    if (cutoff_distance > 0.0) {
+        let ratio = light_distance / cutoff_distance;
+        let r2 = ratio * ratio;
+        let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+        falloff = falloff * window * window;
+    }
+    return falloff;
+}
+
+fn mmd_eval_local_light(
+    light_index: u32,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    surface_albedo: vec3<f32>,
+    spec_color: vec3<f32>,
+    spec_power: f32,
+    has_spec: bool,
+) -> vec3<f32> {
+    let light_type = st_local_lights[light_index].light_type;
+    if (light_type != 1u && light_type != 2u) {
+        return vec3<f32>(0.0);
+    }
+
+    let light_pos = st_local_lights[light_index].position;
+    let to_light = light_pos - world_pos;
+    let light_distance = length(to_light);
+    let light_dir = safe_normalize(to_light, vec3<f32>(0.0, 1.0, 0.0));
+
+    var att = mmd_distance_attenuation(
+        light_distance,
+        st_local_lights[light_index].range,
+        st_local_lights[light_index].decay,
+    );
+    if (light_type == 2u) {
+        let spot_dir = safe_normalize(
+            -st_local_lights[light_index].direction,
+            vec3<f32>(0.0, 1.0, 0.0),
+        );
+        let angle_cos = dot(light_dir, spot_dir);
+        att = att * smoothstep(
+            st_local_lights[light_index].outer_cone_cos,
+            st_local_lights[light_index].inner_cone_cos,
+            angle_cos,
+        );
+    }
+    if (att <= 1e-5) {
+        return vec3<f32>(0.0);
+    }
+
+    let radiance = max(
+        st_local_lights[light_index].color * st_local_lights[light_index].intensity,
+        vec3<f32>(0.0),
+    ) * (att * MMD_RECIPROCAL_PI);
+
+    let ndotl = dot(n, light_dir);
+    let toon_diffuse = smoothstep(-0.05, 0.35, ndotl);
+    let ndotv = clamp(dot(n, v), 0.0, 1.0);
+    let rim_fresnel = pow(1.0 - ndotv, 3.0);
+    let rim_mask = smoothstep(-0.25, 0.45, ndotl);
+
+    var contrib = surface_albedo * radiance * (toon_diffuse + rim_fresnel * rim_mask * 0.35);
+    if (has_spec) {
+        let h = safe_normalize(light_dir + v, n);
+        let spec = pow(max(dot(n, h), 0.0), spec_power);
+        contrib = contrib + spec_color * radiance * spec;
+    }
+    return max(contrib, vec3<f32>(0.0));
 }
 
 @vertex
@@ -159,10 +245,18 @@ fn fs_main(
         u_render_state.view_matrix[2].xyz,
     );
     let vn = safe_normalize(view_mat * n, vec3<f32>(0.0, 0.0, 1.0));
-    let l = safe_normalize(-u_material.light_dir_edge_size.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    var l = safe_normalize(-u_material.light_dir_edge_size.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    var primary_light_color = max(u_material.light_color_pad.rgb, vec3<f32>(0.0));
+    if (u_environment.directional_light_count > 0u) {
+        let dir0 = st_directional_lights[0];
+        l = safe_normalize(-dir0.direction, l);
+        primary_light_color = max(dir0.color * dir0.intensity, vec3<f32>(0.0))
+            * max(u_material.light_color_pad.rgb, vec3<f32>(0.0));
+    }
 
+    var surface_albedo = max(u_material.diffuse_color.rgb, vec3<f32>(0.0));
     var color = clamp(
-        u_material.diffuse_color.rgb * u_material.light_color_pad.rgb
+        u_material.diffuse_color.rgb * primary_light_color
             + u_material.ambient_color_pad.rgb,
         vec3<f32>(0.0),
         vec3<f32>(1.0),
@@ -174,6 +268,7 @@ fn fs_main(
     var tex_rgb = mmd_tex_mul(tex_sample.rgb, u_material.tex_tint);
     tex_rgb = mmd_tex_add(tex_rgb, u_material.tex_add_tint);
     color = color * tex_rgb;
+    surface_albedo = surface_albedo * max(tex_rgb, vec3<f32>(0.0));
     alpha = alpha * tex_sample.a;
     $$ endif
 
@@ -189,6 +284,7 @@ fn fs_main(
         sphere_rgb = mmd_tex_add(sphere_rgb, u_material.sphere_add_tint);
         if (u_material.flags.x == 1u) {
             color = color * sphere_rgb;
+            surface_albedo = surface_albedo * max(sphere_rgb, vec3<f32>(0.0));
         } else if (u_material.flags.x == 2u) {
             color = color + sphere_rgb;
         }
@@ -209,19 +305,85 @@ fn fs_main(
     toon_rgb = mmd_tex_add(toon_rgb, u_material.toon_add_tint);
     color = color * toon_rgb;
 
-    if (
-        u_material.specular_color_power.w > 0.0
-            && any(u_material.specular_color_power.rgb > vec3<f32>(0.0))
-    ) {
-        let v = safe_normalize(
-            u_render_state.camera_position - varyings.world_position,
-            vec3<f32>(0.0, 0.0, 1.0),
-        );
+    let v = safe_normalize(
+        u_render_state.camera_position - varyings.world_position,
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    let spec_color = max(u_material.specular_color_power.rgb, vec3<f32>(0.0));
+    let spec_power = max(u_material.specular_color_power.w, 1e-4);
+    let has_spec = u_material.specular_color_power.w > 0.0 && any(spec_color > vec3<f32>(0.0));
+    if (has_spec) {
         let h = safe_normalize(l + v, n);
-        let spec = pow(max(dot(n, h), 0.0), max(u_material.specular_color_power.w, 1e-4));
-        color = color
-            + u_material.specular_color_power.rgb * u_material.light_color_pad.rgb * spec;
+        let spec = pow(max(dot(n, h), 0.0), spec_power);
+        color = color + spec_color * primary_light_color * spec;
     }
+
+    for (var dir_idx = 1u; dir_idx < u_environment.directional_light_count; dir_idx = dir_idx + 1u) {
+        let dl = st_directional_lights[dir_idx];
+        let dl_dir = safe_normalize(-dl.direction, vec3<f32>(0.0, 1.0, 0.0));
+        let dl_radiance = max(dl.color * dl.intensity, vec3<f32>(0.0)) * MMD_RECIPROCAL_PI;
+        let dl_ndotl = smoothstep(-0.05, 0.35, dot(n, dl_dir));
+        color = color + surface_albedo * dl_radiance * dl_ndotl;
+        if (has_spec) {
+            let dl_h = safe_normalize(dl_dir + v, n);
+            let dl_spec = pow(max(dot(n, dl_h), 0.0), spec_power);
+            color = color + spec_color * dl_radiance * dl_spec;
+        }
+    }
+
+    $$ if USE_CLUSTERED_SHADING is defined
+    let grid_x = max(u_clustered_lighting.screen_dimensions.z, 1u);
+    let grid_y = max(u_clustered_lighting.screen_dimensions.w, 1u);
+    let grid_z = max(u_clustered_lighting.grid_dimensions.x, 1u);
+    let tile_size_x = max(f32(u_clustered_lighting.grid_dimensions.z), 1.0);
+    let tile_size_y = max(f32(u_clustered_lighting.grid_dimensions.w), 1.0);
+    let cluster_x = min(u32(varyings.position.x / tile_size_x), grid_x - 1u);
+    let cluster_y = min(u32(varyings.position.y / tile_size_y), grid_y - 1u);
+    let view_pos = u_render_state.view_matrix * vec4<f32>(varyings.world_position, 1.0);
+    let view_depth = max(-view_pos.z, u_clustered_lighting.depth_params.x);
+    let cluster_z = min(
+        u32(max(
+            floor(log(view_depth) * u_clustered_lighting.depth_params.z
+                + u_clustered_lighting.depth_params.w),
+            0.0,
+        )),
+        grid_z - 1u,
+    );
+    let cluster_index = min(
+        cluster_z * (grid_x * grid_y) + cluster_y * grid_x + cluster_x,
+        max(u_clustered_lighting.grid_dimensions.y, 1u) - 1u,
+    );
+    let cluster = st_cluster_records[cluster_index];
+    for (var i = 0u; i < cluster.count; i = i + 1u) {
+        let light_index = st_cluster_light_indices[cluster.offset + i];
+        if (light_index >= u_local_light_buffer_metadata.total_light_count) {
+            continue;
+        }
+        color = color + mmd_eval_local_light(
+            light_index,
+            varyings.world_position,
+            n,
+            v,
+            surface_albedo,
+            spec_color,
+            spec_power,
+            has_spec,
+        );
+    }
+    $$ else
+    for (var i = 0u; i < u_local_light_buffer_metadata.total_light_count; i = i + 1u) {
+        color = color + mmd_eval_local_light(
+            i,
+            varyings.world_position,
+            n,
+            v,
+            surface_albedo,
+            spec_color,
+            spec_power,
+            has_spec,
+        );
+    }
+    $$ endif
 
     // Prevent NaN or negative radiance from poisoning HDR bloom mip chains.
     color = max(color, vec3<f32>(0.0));
@@ -843,14 +1005,22 @@ mod tests {
     use super::*;
     use myth_render::pipeline::shader_gen::{ShaderCompilationOptions, ShaderGenerator};
     use myth_resources::uniforms::{
-        DynamicModelUniforms, EnvironmentUniforms, RenderStateUniforms, scene_lighting_structs_wgsl,
+        DynamicModelUniforms, EnvironmentUniforms, RenderStateUniforms,
+        clustered_lighting_structs_wgsl, scene_lighting_structs_wgsl,
     };
 
-    fn compile_toon_variant(material: &MmdToonMaterial, skinned: bool) -> String {
+    fn compile_toon_variant(material: &MmdToonMaterial, skinned: bool, clustered: bool) -> String {
         let mut options = ShaderCompilationOptions::new();
         options.defines_mut().merge(&material.shader_defines());
         options.add_define("HAS_NORMAL", "1");
         options.add_define("HAS_UV", "1");
+        if clustered {
+            options.add_define("USE_CLUSTERED_SHADING", "1");
+            options.inject_code(
+                "clustered_lighting_structs",
+                clustered_lighting_structs_wgsl(),
+            );
+        }
 
         let mut vertex_fields = String::from(
             "@location(0) position: vec3<f32>,\n\
@@ -886,6 +1056,7 @@ mod tests {
                 "{}\n{}\n{}\n\
                  @group(0) @binding(0) var<uniform> u_render_state: RenderState;\n\
                  @group(0) @binding(1) var<uniform> u_environment: Environment;\n\
+                 @group(0) @binding(2) var<storage, read> st_directional_lights: array<Struct_lights>;\n\
                  {}\n\
                  {}",
                 RenderStateUniforms::wgsl_struct_def("RenderState"),
@@ -921,14 +1092,18 @@ mod tests {
     #[test]
     fn toon_material_body_validates_with_naga_across_texture_and_skinning_variants() {
         let mat = MmdToonMaterial::default();
-        validate_wgsl(&compile_toon_variant(&mat, false));
-        validate_wgsl(&compile_toon_variant(&mat, true));
+        for clustered in [false, true] {
+            validate_wgsl(&compile_toon_variant(&mat, false, clustered));
+            validate_wgsl(&compile_toon_variant(&mat, true, clustered));
+        }
 
         mat.set_albedo_map(Some(TextureHandle::system_reserved(1)));
         mat.set_toon_map(Some(TextureHandle::system_reserved(2)));
         mat.set_sphere_map(Some(TextureHandle::system_reserved(3)));
-        validate_wgsl(&compile_toon_variant(&mat, false));
-        validate_wgsl(&compile_toon_variant(&mat, true));
+        for clustered in [false, true] {
+            validate_wgsl(&compile_toon_variant(&mat, false, clustered));
+            validate_wgsl(&compile_toon_variant(&mat, true, clustered));
+        }
     }
 
     #[test]

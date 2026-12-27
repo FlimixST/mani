@@ -235,6 +235,11 @@ impl MmdModel {
         options: VmdClipBuildOptions,
     ) -> Result<MmdClip, MmdError> {
         let imported = import_vmd_motion(bytes)?;
+        let visibility_keys: Vec<(f32, bool)> = imported
+            .property_ik_frames
+            .iter()
+            .map(|entry| (entry.frame as f32, entry.show != 0))
+            .collect();
         let clip = build_mmd_registered_pair_clip_with_options(
             &self.runtime,
             &imported,
@@ -244,7 +249,7 @@ impl MmdModel {
             self.runtime.ik_count(),
             options,
         )?;
-        Ok(MmdClip::from_runtime_clip(clip))
+        Ok(MmdClip::from_runtime_clip(clip, visibility_keys))
     }
 
     /// Reads a `.vmd` file from disk and binds it to this model.
