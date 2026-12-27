@@ -22,6 +22,7 @@ pub struct Renderer2D {
     inner: vello::Renderer,
     intermediate: Option<IntermediateTarget>,
     blitters: FxHashMap<wgpu::TextureFormat, TextureBlitter>,
+    scratch_scene: vello::Scene,
 }
 
 impl fmt::Debug for Renderer2D {
@@ -42,6 +43,7 @@ impl Renderer2D {
             inner,
             intermediate: None,
             blitters: FxHashMap::default(),
+            scratch_scene: vello::Scene::new(),
         })
     }
 
@@ -59,8 +61,7 @@ impl Renderer2D {
         params: &vello::RenderParams,
     ) -> Result<(), Error2D> {
         validate_dimensions(params.width, params.height)?;
-        self.inner
-            .render_to_texture(ctx.device(), ctx.queue(), scene, target_view, params)?;
+        self.render_scene_preserving_atlas(ctx.device(), ctx.queue(), scene, target_view, params)?;
         Ok(())
     }
 
@@ -116,14 +117,14 @@ impl Renderer2D {
             ));
         }
 
-        if let Some(target) = self.intermediate.as_ref() {
-            self.inner
-                .render_to_texture(device, queue, scene, &target.view, params)?;
+        let target_view_opt = self.intermediate.as_ref().map(|t| t.view.clone());
+        if let Some(intermediate_view) = target_view_opt {
+            self.render_scene_preserving_atlas(device, queue, scene, &intermediate_view, params)?;
             let blitter = self
                 .blitters
                 .entry(target_format)
                 .or_insert_with(|| TextureBlitter::new(device, target_format));
-            blitter.copy(device, encoder, &target.view, target_view);
+            blitter.copy(device, encoder, &intermediate_view, target_view);
         }
         Ok(())
     }
@@ -153,6 +154,42 @@ impl Renderer2D {
     #[inline]
     pub fn inner_mut(&mut self) -> &mut vello::Renderer {
         &mut self.inner
+    }
+
+    /// Works around a vello 0.10 bug where a scene with no resource patches makes
+    /// `Resolver::resolve` return a 0x0 `Images`, freeing the GPU image atlas while
+    /// leaving previously uploaded images marked clean (so they render blank later).
+    fn render_scene_preserving_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &vello::Scene,
+        target_view: &wgpu::TextureView,
+        params: &vello::RenderParams,
+    ) -> Result<(), Error2D> {
+        if !scene.encoding().resources.patches.is_empty() {
+            self.inner
+                .render_to_texture(device, queue, scene, target_view, params)?;
+            return Ok(());
+        }
+
+        self.scratch_scene.reset();
+        self.scratch_scene.append(scene, None);
+        let noop_gradient = peniko::Gradient::new_linear((0.0, 0.0), (1.0, 0.0)).with_stops([
+            (0.0, peniko::Color::from_rgba8(0, 0, 0, 0)),
+            (1.0, peniko::Color::from_rgba8(255, 255, 255, 0)),
+        ]);
+        self.scratch_scene.fill(
+            peniko::Fill::NonZero,
+            vello::kurbo::Affine::IDENTITY,
+            &noop_gradient,
+            None,
+            &vello::kurbo::Rect::new(-2.0, -2.0, -1.0, -1.0),
+        );
+        assert!(!self.scratch_scene.encoding().resources.patches.is_empty());
+        self.inner
+            .render_to_texture(device, queue, &self.scratch_scene, target_view, params)?;
+        Ok(())
     }
 }
 
@@ -259,6 +296,112 @@ mod tests {
         };
         renderer.render_to_view(&ctx, &scene, &view, format, &params)?;
         let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_image_survives_solid_only_scene_render() -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
+            return Ok(());
+        };
+        let mut renderer = Renderer2D::new(
+            &ctx,
+            vello::RendererOptions {
+                antialiasing_support: vello::AaSupport::area_only(),
+                ..Default::default()
+            },
+        )?;
+
+        let size = 16u32;
+        let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("mani_2d_atlas_persist_target"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let params = vello::RenderParams {
+            base_color: peniko::Color::TRANSPARENT,
+            width: size,
+            height: size,
+            antialiasing_method: vello::AaConfig::Area,
+        };
+
+        let red_pixels = [255u8, 0, 0, 255].repeat((size * size) as usize);
+        let image = peniko::ImageData {
+            data: peniko::Blob::new(std::sync::Arc::new(red_pixels)),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: size,
+            height: size,
+        };
+
+        let mut img_scene = vello::Scene::new();
+        img_scene.draw_image(&peniko::ImageBrush::new(image.clone()), Affine::IDENTITY);
+        renderer.render_to_storage_texture(&ctx, &img_scene, &view, &params)?;
+
+        let solid_scene = vello::Scene::new();
+        renderer.render_to_storage_texture(&ctx, &solid_scene, &view, &params)?;
+
+        let mut img_scene_again = vello::Scene::new();
+        img_scene_again.draw_image(&peniko::ImageBrush::new(image), Affine::IDENTITY);
+        renderer.render_to_storage_texture(&ctx, &img_scene_again, &view, &params)?;
+
+        let padded_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mani_2d_atlas_persist_readback"),
+            size: u64::from(padded_row) * u64::from(size),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(size),
+                },
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()??;
+        let mapped = slice.get_mapped_range();
+        let center_offset = (8 * padded_row + 8 * 4) as usize;
+        let pixel = &mapped[center_offset..center_offset + 4];
+        assert!(
+            pixel[0] >= 240 && pixel[1] <= 15 && pixel[2] <= 15 && pixel[3] >= 240,
+            "expected cached image to stay red after empty/solid-only render, got {pixel:?}"
+        );
         Ok(())
     }
 }
