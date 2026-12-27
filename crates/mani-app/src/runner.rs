@@ -104,10 +104,8 @@ pub trait App: Sized + 'static {
 /// Starts a `winit` event loop and drives `A`.
 pub fn run<A: App>(config: AppConfig) -> Result<(), AppError> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(match config.redraw_mode {
-        RedrawMode::Continuous => ControlFlow::Poll,
-        RedrawMode::OnDemand => ControlFlow::Wait,
-    });
+    // Wait avoids 100% CPU busy-spinning; Continuous mode chains request_redraw() per frame.
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut runner = Runner::<A>::new(config);
     event_loop.run_app(&mut runner)?;
     if let Some(err) = runner.fatal_error {
@@ -126,6 +124,9 @@ struct ActiveState<A> {
     start_time: Instant,
     last_frame: Instant,
     frame_index: u64,
+    occluded: bool,
+    pending_resize: Option<(u32, u32)>,
+    needs_reconfigure: bool,
 }
 
 struct Runner<A> {
@@ -199,6 +200,9 @@ impl<A: App> Runner<A> {
             start_time: now,
             last_frame: now,
             frame_index: 0,
+            occluded: false,
+            pending_resize: None,
+            needs_reconfigure: false,
         });
         Ok(())
     }
@@ -230,17 +234,37 @@ impl<A: App> ApplicationHandler for Runner<A> {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
             }
+            WindowEvent::Occluded(occluded) => {
+                state.occluded = occluded;
+                if !occluded && self.config.redraw_mode == RedrawMode::Continuous {
+                    state.window.request_redraw();
+                }
+            }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
-                    if let Err(err) = state.surface.resize(&state.gpu, size.width, size.height) {
-                        log::error!("surface resize failed: {err}");
-                    } else {
-                        state.app.on_resize(&state.gpu, size.width, size.height);
+                    state.pending_resize = Some((size.width, size.height));
+                    if !state.occluded {
                         state.window.request_redraw();
                     }
                 }
             }
             WindowEvent::RedrawRequested => {
+                if state.occluded {
+                    return;
+                }
+
+                if let Some((width, height)) = state.pending_resize.take() {
+                    if let Err(err) = state.surface.resize(&state.gpu, width, height) {
+                        log::error!("surface resize failed: {err}");
+                    } else {
+                        state.needs_reconfigure = false;
+                        state.app.on_resize(&state.gpu, width, height);
+                    }
+                } else if state.needs_reconfigure {
+                    state.surface.reconfigure(&state.gpu);
+                    state.needs_reconfigure = false;
+                }
+
                 let now = Instant::now();
                 let dt = (now - state.last_frame).as_secs_f32().min(0.25);
                 let elapsed = (now - state.start_time).as_secs_f32();
@@ -264,6 +288,9 @@ impl<A: App> ApplicationHandler for Runner<A> {
                     if !*ctx.exit_requested {
                         match state.surface.acquire(&state.gpu) {
                             Ok(frame) => {
+                                if frame.suboptimal {
+                                    state.needs_reconfigure = true;
+                                }
                                 if let Err(err) = state.app.render(&mut ctx, &frame) {
                                     log::error!("render error: {err}");
                                     self.fatal_error = Some(err);
@@ -284,18 +311,20 @@ impl<A: App> ApplicationHandler for Runner<A> {
 
                 if exit_requested {
                     event_loop.exit();
-                } else if redraw_requested {
+                } else if redraw_requested && !state.occluded {
                     state.window.request_redraw();
                 }
             }
             other => {
                 state.event_scratch.clear();
                 translate_window_event(&other, &mut state.event_scratch);
+                let had_events = !state.event_scratch.is_empty();
                 for ev in state.event_scratch.drain(..) {
                     state.app.on_event(&ev);
                     state.input.push_event(ev);
                 }
-                if self.config.redraw_mode == RedrawMode::OnDemand {
+                if had_events && !state.occluded && self.config.redraw_mode == RedrawMode::OnDemand
+                {
                     state.window.request_redraw();
                 }
             }

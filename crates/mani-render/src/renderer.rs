@@ -7,6 +7,7 @@ use mani_gpu::{
     RenderPipelineKey, RenderTarget, SamplerKey, TransientTextureDesc, TransientTexturePool,
 };
 use mani_shader::ShaderRegistry;
+use rustc_hash::FxHashMap;
 
 use crate::error::RenderError;
 use crate::ibl::{IblBaker, IblEnv, SkyBakeParams};
@@ -22,6 +23,10 @@ use crate::shadows::{CASCADE_COUNT, CascadeConfig, ShadowMapResources, compute_c
 use crate::uniforms::{ClusterCullUniforms, FrameUniforms, GpuInstance, ShadowCascadeUniforms};
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+// High bit distinguishes alpha-tested PBR pipelines from opaque Early-Z PBR pipelines.
+const ALPHA_TEST_SHADER_BIT: u64 = 1u64 << 63;
+const SKINNING_WORKGROUP_SIZE: u32 = 64;
+const SKINNING_CACHE_PRUNE_THRESHOLD: usize = 256;
 
 /// Camera parameters for a single 3D view.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,7 +90,7 @@ struct PreparedDraw {
     material: Handle<GpuMaterial>,
     mesh: Handle<GpuMesh>,
     submesh_index: u32,
-    instance_index: u32,
+    draw_index: u32,
     distance_sq: f32,
 }
 
@@ -93,7 +98,23 @@ struct PreparedDraw {
 struct ShadowDraw {
     mesh: Handle<GpuMesh>,
     submesh_index: u32,
-    instance_index: u32,
+    draw_index: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PackedInstanceRanges {
+    opaque_start: u32,
+    transparent_start: u32,
+    shadow_starts: [u32; CASCADE_COUNT],
+}
+
+#[derive(Debug)]
+struct CachedSkinningState {
+    handle: Handle<GpuMesh>,
+    bind_group: wgpu::BindGroup,
+    bone_buffer_gen: u64,
+    dispatched_bone_version: u64,
+    dispatched_vertex_version: u64,
 }
 
 /// Modular 3D renderer with CSM shadows, clustered forward lighting, IBL,
@@ -115,12 +136,15 @@ pub struct Renderer3D {
     shadow_bind_group: wgpu::BindGroup,
     skybox_bgl: wgpu::BindGroupLayout,
     skybox_bind_group: wgpu::BindGroup,
+    skinning_bgl: wgpu::BindGroupLayout,
+    skinning_cache: FxHashMap<u64, CachedSkinningState>,
     custom_passes: Vec<Box<dyn RenderPassNode>>,
     post_stack: PostProcessStack,
     scratch_opaque: Vec<PreparedDraw>,
     scratch_transparent: Vec<PreparedDraw>,
     scratch_instances: Vec<GpuInstance>,
-    scratch_shadow_draws: Vec<ShadowDraw>,
+    scratch_shadow_cascades: [Vec<ShadowDraw>; CASCADE_COUNT],
+    scratch_skin_meshes: Vec<Handle<GpuMesh>>,
 }
 
 impl Renderer3D {
@@ -161,6 +185,8 @@ impl Renderer3D {
         let skybox_bind_group =
             create_skybox_bind_group(ctx, &skybox_bgl, frame_ring.buffer(), &ibl);
 
+        let skinning_bgl = create_skinning_bgl(ctx.device());
+
         let mut post_stack = PostProcessStack::new();
         post_stack.push(Box::new(AgxTonemapEffect::new(ctx, shaders.post_agx)));
 
@@ -180,12 +206,15 @@ impl Renderer3D {
             shadow_bind_group,
             skybox_bgl,
             skybox_bind_group,
+            skinning_bgl,
+            skinning_cache: FxHashMap::default(),
             custom_passes: Vec::new(),
             post_stack,
             scratch_opaque: Vec::with_capacity(256),
             scratch_transparent: Vec::with_capacity(64),
             scratch_instances: Vec::with_capacity(256),
-            scratch_shadow_draws: Vec::with_capacity(256),
+            scratch_shadow_cascades: std::array::from_fn(|_| Vec::with_capacity(128)),
+            scratch_skin_meshes: Vec::with_capacity(16),
         })
     }
 
@@ -285,11 +314,12 @@ impl Renderer3D {
             return Err(RenderError::InvalidCamera("projection matrix is singular"));
         };
 
-        self.collect_and_sort_draws(
+        let ranges = self.collect_and_sort_draws(
             meshes,
             materials,
             scene,
             view_proj,
+            &cascades,
             scene_format,
             scene_msaa,
         );
@@ -307,12 +337,15 @@ impl Renderer3D {
         );
         let frame_offset = self.frame_ring.push(&frame_uniforms)?;
 
+        let sun_active = scene.sun.intensity > 0.0;
         let mut cascade_offsets = [0u32; CASCADE_COUNT];
-        for (i, slot) in cascade_offsets.iter_mut().enumerate() {
-            let shadow_u = ShadowCascadeUniforms {
-                light_view_proj: cascades.view_proj[i].to_cols_array_2d(),
-            };
-            *slot = self.frame_ring.push(&shadow_u)?;
+        if sun_active {
+            for (i, slot) in cascade_offsets.iter_mut().enumerate() {
+                let shadow_u = ShadowCascadeUniforms {
+                    light_view_proj: cascades.view_proj[i].to_cols_array_2d(),
+                };
+                *slot = self.frame_ring.push(&shadow_u)?;
+            }
         }
 
         for pass in &mut self.custom_passes {
@@ -336,6 +369,8 @@ impl Renderer3D {
                 label: Some("mani_renderer_3d_encoder"),
             });
 
+        self.encode_skinning_pass(ctx, registry, meshes, scene, &mut encoder)?;
+
         if light_count > 0 {
             let cull_pipeline = self.get_or_create_light_cull_pipeline(ctx, registry)?;
             let cull_uniforms = ClusterCullUniforms {
@@ -358,7 +393,16 @@ impl Renderer3D {
             );
         }
 
-        self.encode_shadow_passes(ctx, registry, meshes, &mut encoder, &cascade_offsets)?;
+        if sun_active {
+            self.encode_shadow_passes(
+                ctx,
+                registry,
+                meshes,
+                &mut encoder,
+                &cascade_offsets,
+                &ranges.shadow_starts,
+            )?;
+        }
 
         let hdr_tex = use_post.then(|| {
             self.transient_pool.acquire(
@@ -405,6 +449,8 @@ impl Renderer3D {
             scene_format,
             scene_msaa,
             frame_offset,
+            ranges.opaque_start,
+            ranges.transparent_start,
         )?;
 
         self.run_custom_passes(
@@ -457,22 +503,33 @@ impl Renderer3D {
             create_skybox_bind_group(ctx, &self.skybox_bgl, self.frame_ring.buffer(), &self.ibl);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_and_sort_draws(
         &mut self,
         meshes: &MeshStore,
         materials: &MaterialStore,
         scene: &SceneFrame,
         view_proj: Mat4,
+        cascades: &crate::shadows::CascadeResult,
         color_format: wgpu::TextureFormat,
         msaa: MsaaSamples,
-    ) {
+    ) -> PackedInstanceRanges {
         self.scratch_opaque.clear();
         self.scratch_transparent.clear();
         self.scratch_instances.clear();
-        self.scratch_shadow_draws.clear();
+        for cascade_draws in &mut self.scratch_shadow_cascades {
+            cascade_draws.clear();
+        }
 
         let frustum = Frustum::from_view_proj(view_proj);
-        for item in &scene.draws {
+        let sun_active = scene.sun.intensity > 0.0;
+        let cascade_frustums: [Frustum; CASCADE_COUNT] =
+            std::array::from_fn(|i| Frustum::from_view_proj(cascades.view_proj[i]));
+
+        for (raw_idx, item) in scene.draws.iter().enumerate() {
+            let Ok(draw_index) = u32::try_from(raw_idx) else {
+                break;
+            };
             let Some(mesh) = meshes.get(item.mesh) else {
                 continue;
             };
@@ -483,32 +540,30 @@ impl Renderer3D {
                 continue;
             }
 
-            let Ok(instance_index) = u32::try_from(self.scratch_instances.len()) else {
-                break;
-            };
             let world_sphere = mesh.bounding_sphere().transformed_by(item.world_matrix);
-            let visible = frustum.intersects_sphere(world_sphere);
-            if !visible && !item.cast_shadows {
+            if sun_active && item.cast_shadows {
+                for (c, cascade_frustum) in cascade_frustums.iter().enumerate() {
+                    if cascade_frustum.intersects_sphere(world_sphere) {
+                        self.scratch_shadow_cascades[c].push(ShadowDraw {
+                            mesh: item.mesh,
+                            submesh_index: item.submesh_index,
+                            draw_index,
+                        });
+                    }
+                }
+            }
+
+            if !frustum.intersects_sphere(world_sphere) {
                 continue;
             }
 
-            self.scratch_instances
-                .push(GpuInstance::from_world_matrix(item.world_matrix));
-
-            if item.cast_shadows {
-                self.scratch_shadow_draws.push(ShadowDraw {
-                    mesh: item.mesh,
-                    submesh_index: item.submesh_index,
-                    instance_index,
-                });
-            }
-
-            if !visible {
-                continue;
-            }
-
+            let shader_key = if material.is_alpha_tested() {
+                material.shader_id().raw() | ALPHA_TEST_SHADER_BIT
+            } else {
+                material.shader_id().raw()
+            };
             let pipeline_key = RenderPipelineKey {
-                shader_id: material.shader_id().raw(),
+                shader_id: shader_key,
                 target_format: color_format,
                 depth_format: Some(wgpu::TextureFormat::Depth32Float),
                 msaa,
@@ -520,7 +575,7 @@ impl Renderer3D {
                 material: item.material,
                 mesh: item.mesh,
                 submesh_index: item.submesh_index,
-                instance_index,
+                draw_index,
                 distance_sq: world_sphere.center.distance_squared(scene.camera.position),
             };
 
@@ -531,9 +586,11 @@ impl Renderer3D {
             }
         }
 
-        // Sort opaque draws by (pipeline, material, mesh) to minimize state and bind-group churn.
+        // Sort opaque draws by coarse front-to-back bucket, then (pipeline, material, mesh, submesh)
+        // to retain Early-Z while coalescing identical draws into instanced calls.
         self.scratch_opaque.sort_unstable_by_key(|d| {
             (
+                coarse_depth_bucket(d.distance_sq),
                 d.pipeline_key.shader_id,
                 d.pipeline_key.cull_mode.map_or(0u8, |f| match f {
                     wgpu::Face::Front => 1,
@@ -541,12 +598,179 @@ impl Renderer3D {
                 }),
                 d.material.to_raw_u64(),
                 d.mesh.to_raw_u64(),
+                d.submesh_index,
             )
         });
 
         // Sort transparent draws back-to-front.
         self.scratch_transparent
             .sort_unstable_by(|a, b| b.distance_sq.total_cmp(&a.distance_sq));
+
+        // Sort each shadow cascade by (mesh, submesh) for instanced shadow coalescing.
+        for cascade_draws in &mut self.scratch_shadow_cascades {
+            cascade_draws.sort_unstable_by_key(|d| (d.mesh.to_raw_u64(), d.submesh_index));
+        }
+
+        let opaque_start = u32::try_from(self.scratch_instances.len()).unwrap_or(0);
+        for d in &self.scratch_opaque {
+            let world = scene.draws[d.draw_index as usize].world_matrix;
+            self.scratch_instances
+                .push(GpuInstance::from_world_matrix(world));
+        }
+
+        let transparent_start = u32::try_from(self.scratch_instances.len()).unwrap_or(0);
+        for d in &self.scratch_transparent {
+            let world = scene.draws[d.draw_index as usize].world_matrix;
+            self.scratch_instances
+                .push(GpuInstance::from_world_matrix(world));
+        }
+
+        let mut shadow_starts = [0u32; CASCADE_COUNT];
+        for (c, cascade_draws) in self.scratch_shadow_cascades.iter().enumerate() {
+            shadow_starts[c] = u32::try_from(self.scratch_instances.len()).unwrap_or(0);
+            for d in cascade_draws {
+                let world = scene.draws[d.draw_index as usize].world_matrix;
+                self.scratch_instances
+                    .push(GpuInstance::from_world_matrix_shadow_only(world));
+            }
+        }
+
+        PackedInstanceRanges {
+            opaque_start,
+            transparent_start,
+            shadow_starts,
+        }
+    }
+
+    fn get_or_create_skinning_pipeline(
+        &mut self,
+        ctx: &GpuContext,
+        registry: &ShaderRegistry,
+    ) -> Result<std::sync::Arc<wgpu::ComputePipeline>, RenderError> {
+        let shader_id = self.shaders.skinning;
+        let skinning_bgl = &self.skinning_bgl;
+        self.pipelines
+            .get_or_create_compute(shader_id.raw(), || -> Result<_, RenderError> {
+                let module = registry.get_or_create_wgpu_module(ctx.device(), shader_id, &[])?;
+                let layout = ctx
+                    .device()
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("mani_skinning_layout"),
+                        bind_group_layouts: &[skinning_bgl],
+                        push_constant_ranges: &[],
+                    });
+                Ok(ctx
+                    .device()
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("mani_skinning_pipeline"),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some("cs_skin"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        cache: None,
+                    }))
+            })
+    }
+
+    fn encode_skinning_pass(
+        &mut self,
+        ctx: &GpuContext,
+        registry: &ShaderRegistry,
+        meshes: &MeshStore,
+        scene: &SceneFrame,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<(), RenderError> {
+        self.scratch_skin_meshes.clear();
+
+        for item in &scene.draws {
+            let Some(mesh) = meshes.get(item.mesh) else {
+                continue;
+            };
+            let Some(skin) = mesh.skin() else {
+                continue;
+            };
+            // Version 0 holds the rest pose uploaded at mesh creation.
+            if skin.bone_version() == 0 || mesh.vertex_count() == 0 {
+                continue;
+            }
+            let key = item.mesh.to_raw_u64();
+            let needs_dispatch = self.skinning_cache.get(&key).is_none_or(|c| {
+                c.dispatched_bone_version != skin.bone_version()
+                    || c.dispatched_vertex_version != mesh.rest_vertex_version()
+            });
+            if needs_dispatch {
+                self.scratch_skin_meshes.push(item.mesh);
+            }
+        }
+
+        if self.scratch_skin_meshes.is_empty() {
+            return Ok(());
+        }
+
+        self.scratch_skin_meshes
+            .sort_unstable_by_key(|h| h.to_raw_u64());
+        self.scratch_skin_meshes.dedup();
+
+        if self.skinning_cache.len() > SKINNING_CACHE_PRUNE_THRESHOLD {
+            self.skinning_cache
+                .retain(|_, state| meshes.get(state.handle).is_some());
+        }
+
+        let pipeline = self.get_or_create_skinning_pipeline(ctx, registry)?;
+        let device = ctx.device();
+
+        // Populate or refresh bind groups before borrowing them inside the compute pass.
+        for &handle in &self.scratch_skin_meshes {
+            let Some(mesh) = meshes.get(handle) else {
+                continue;
+            };
+            let Some(skin) = mesh.skin() else {
+                continue;
+            };
+            let key = handle.to_raw_u64();
+            let rebuild = self
+                .skinning_cache
+                .get(&key)
+                .is_none_or(|c| c.bone_buffer_gen != skin.bone_buffer_gen());
+            if rebuild {
+                let bind_group = create_skinning_bind_group(device, &self.skinning_bgl, mesh, skin);
+                self.skinning_cache.insert(
+                    key,
+                    CachedSkinningState {
+                        handle,
+                        bind_group,
+                        bone_buffer_gen: skin.bone_buffer_gen(),
+                        dispatched_bone_version: 0,
+                        dispatched_vertex_version: 0,
+                    },
+                );
+            }
+        }
+
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("mani_skinning_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+
+        for &handle in &self.scratch_skin_meshes {
+            let Some(mesh) = meshes.get(handle) else {
+                continue;
+            };
+            let Some(skin) = mesh.skin() else {
+                continue;
+            };
+            let key = handle.to_raw_u64();
+            if let Some(cached) = self.skinning_cache.get_mut(&key) {
+                pass.set_bind_group(0, &cached.bind_group, &[]);
+                let workgroups = mesh.vertex_count().div_ceil(SKINNING_WORKGROUP_SIZE);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+                cached.dispatched_bone_version = skin.bone_version();
+                cached.dispatched_vertex_version = mesh.rest_vertex_version();
+            }
+        }
+
+        Ok(())
     }
 
     fn get_or_create_light_cull_pipeline(
@@ -558,7 +782,7 @@ impl Renderer3D {
         let cull_bgl = self.lighting.cull_bind_group_layout();
         self.pipelines
             .get_or_create_compute(shader_id.raw(), || -> Result<_, RenderError> {
-                let (module, _) = registry.create_wgpu_module(ctx.device(), shader_id, &[])?;
+                let module = registry.get_or_create_wgpu_module(ctx.device(), shader_id, &[])?;
                 let layout = ctx
                     .device()
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -586,6 +810,7 @@ impl Renderer3D {
         meshes: &MeshStore,
         encoder: &mut wgpu::CommandEncoder,
         cascade_offsets: &[u32; CASCADE_COUNT],
+        shadow_starts: &[u32; CASCADE_COUNT],
     ) -> Result<(), RenderError> {
         let key = RenderPipelineKey {
             shader_id: self.shaders.shadow.raw(),
@@ -600,7 +825,8 @@ impl Renderer3D {
         let pipeline = self
             .pipelines
             .get_or_create_render(key, || -> Result<_, RenderError> {
-                let (module, _) = registry.create_wgpu_module(ctx.device(), shadow_shader, &[])?;
+                let module =
+                    registry.get_or_create_wgpu_module(ctx.device(), shadow_shader, &[])?;
                 let layout = ctx
                     .device()
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -656,24 +882,42 @@ impl Renderer3D {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+
+            let draws = &self.scratch_shadow_cascades[cascade_idx];
+            if draws.is_empty() {
+                continue;
+            }
+
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &self.shadow_bind_group, &[offset]);
             pass.set_vertex_buffer(1, self.instances.buffer().slice(..));
 
-            for draw in &self.scratch_shadow_draws {
-                let Some(mesh) = meshes.get(draw.mesh) else {
-                    continue;
-                };
-                let Some(sub) = mesh.submeshes().get(draw.submesh_index as usize) else {
-                    continue;
-                };
-                pass.set_vertex_buffer(0, mesh.render_vertex_buffer().slice(..));
-                pass.set_index_buffer(mesh.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(
-                    sub.index_range.clone(),
-                    0,
-                    draw.instance_index..(draw.instance_index + 1),
-                );
+            let base_instance = shadow_starts[cascade_idx];
+            let mut last_mesh: Option<Handle<GpuMesh>> = None;
+            let mut idx = 0usize;
+            while idx < draws.len() {
+                let first = draws[idx];
+                let mut end = idx + 1;
+                while end < draws.len()
+                    && draws[end].mesh == first.mesh
+                    && draws[end].submesh_index == first.submesh_index
+                {
+                    end += 1;
+                }
+
+                if let Some(mesh) = meshes.get(first.mesh)
+                    && let Some(sub) = mesh.submeshes().get(first.submesh_index as usize)
+                {
+                    if last_mesh != Some(first.mesh) {
+                        pass.set_vertex_buffer(0, mesh.render_vertex_buffer().slice(..));
+                        pass.set_index_buffer(mesh.index_buffer().slice(..), mesh.index_format());
+                        last_mesh = Some(first.mesh);
+                    }
+                    let inst_start = base_instance.saturating_add(u32::try_from(idx).unwrap_or(0));
+                    let inst_end = base_instance.saturating_add(u32::try_from(end).unwrap_or(0));
+                    pass.draw_indexed(sub.index_range.clone(), 0, inst_start..inst_end);
+                }
+                idx = end;
             }
         }
         Ok(())
@@ -694,6 +938,8 @@ impl Renderer3D {
         color_format: wgpu::TextureFormat,
         msaa: MsaaSamples,
         frame_offset: u32,
+        opaque_start: u32,
+        transparent_start: u32,
     ) -> Result<(), RenderError> {
         let skybox_pipeline = if scene.draw_skybox {
             Some(self.get_or_create_skybox_pipeline(ctx, registry, color_format, msaa)?)
@@ -701,12 +947,17 @@ impl Renderer3D {
             None
         };
 
-        // Ensure all required material pipelines are cached before beginning the render pass.
+        // Pre-warm required material pipelines before starting the render pass,
+        // deduplicating consecutive identical keys.
+        let mut warmed_key: Option<RenderPipelineKey> = None;
         for draw in self
             .scratch_opaque
             .iter()
             .chain(self.scratch_transparent.iter())
         {
+            if warmed_key == Some(draw.pipeline_key) {
+                continue;
+            }
             let Some(mat) = materials.get(draw.material) else {
                 continue;
             };
@@ -716,6 +967,7 @@ impl Renderer3D {
                 .get_or_create_render(key, || -> Result<_, RenderError> {
                     build_mesh_pipeline(ctx, registry, frame_bgl, mat, key)
                 })?;
+            warmed_key = Some(key);
         }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -745,52 +997,43 @@ impl Renderer3D {
             occlusion_query_set: None,
         });
 
+        if !self.scratch_opaque.is_empty() {
+            pass.set_bind_group(0, &self.frame_bind_group, &[frame_offset]);
+            pass.set_vertex_buffer(1, self.instances.buffer().slice(..));
+            encode_instanced_draw_list(
+                &mut pass,
+                &self.scratch_opaque,
+                opaque_start,
+                meshes,
+                materials,
+                &mut self.pipelines,
+                ctx,
+                registry,
+                &self.frame_bgl,
+            )?;
+        }
+
+        // Draw skybox after opaque geometry so hardware Early-Z skips occluded sky pixels.
         if let Some(ref sky_pipe) = skybox_pipeline {
             pass.set_pipeline(sky_pipe);
             pass.set_bind_group(0, &self.skybox_bind_group, &[frame_offset]);
             pass.draw(0..3, 0..1);
         }
 
-        pass.set_bind_group(0, &self.frame_bind_group, &[frame_offset]);
-        pass.set_vertex_buffer(1, self.instances.buffer().slice(..));
-
-        let mut last_key: Option<RenderPipelineKey> = None;
-        let mut last_mat: Option<Handle<GpuMaterial>> = None;
-
-        for draw in self
-            .scratch_opaque
-            .iter()
-            .chain(self.scratch_transparent.iter())
-        {
-            let Some(mesh) = meshes.get(draw.mesh) else {
-                continue;
-            };
-            let Some(mat) = materials.get(draw.material) else {
-                continue;
-            };
-            let Some(sub) = mesh.submeshes().get(draw.submesh_index as usize) else {
-                continue;
-            };
-
-            if last_key != Some(draw.pipeline_key) {
-                let pipe = self.pipelines.get_or_create_render(draw.pipeline_key, || {
-                    build_mesh_pipeline(ctx, registry, &self.frame_bgl, mat, draw.pipeline_key)
-                })?;
-                pass.set_pipeline(&pipe);
-                last_key = Some(draw.pipeline_key);
-            }
-            if last_mat != Some(draw.material) {
-                pass.set_bind_group(1, mat.bind_group(), &[]);
-                last_mat = Some(draw.material);
-            }
-
-            pass.set_vertex_buffer(0, mesh.render_vertex_buffer().slice(..));
-            pass.set_index_buffer(mesh.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(
-                sub.index_range.clone(),
-                0,
-                draw.instance_index..(draw.instance_index + 1),
-            );
+        if !self.scratch_transparent.is_empty() {
+            pass.set_bind_group(0, &self.frame_bind_group, &[frame_offset]);
+            pass.set_vertex_buffer(1, self.instances.buffer().slice(..));
+            encode_instanced_draw_list(
+                &mut pass,
+                &self.scratch_transparent,
+                transparent_start,
+                meshes,
+                materials,
+                &mut self.pipelines,
+                ctx,
+                registry,
+                &self.frame_bgl,
+            )?;
         }
         Ok(())
     }
@@ -814,7 +1057,8 @@ impl Renderer3D {
         let skybox_shader = self.shaders.skybox;
         self.pipelines
             .get_or_create_render(key, || -> Result<_, RenderError> {
-                let (module, _) = registry.create_wgpu_module(ctx.device(), skybox_shader, &[])?;
+                let module =
+                    registry.get_or_create_wgpu_module(ctx.device(), skybox_shader, &[])?;
                 let layout = ctx
                     .device()
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -902,6 +1146,71 @@ impl Renderer3D {
     }
 }
 
+#[inline]
+fn coarse_depth_bucket(distance_sq: f32) -> u8 {
+    // Upper exponent bits of non-negative f32 give monotonic logarithmic distance buckets.
+    (distance_sq.max(0.0).to_bits() >> 24) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_instanced_draw_list(
+    pass: &mut wgpu::RenderPass<'_>,
+    draws: &[PreparedDraw],
+    base_instance: u32,
+    meshes: &MeshStore,
+    materials: &MaterialStore,
+    pipelines: &mut PipelineCache<RenderPipelineKey>,
+    ctx: &GpuContext,
+    registry: &ShaderRegistry,
+    frame_bgl: &wgpu::BindGroupLayout,
+) -> Result<(), RenderError> {
+    let mut last_key: Option<RenderPipelineKey> = None;
+    let mut last_mat: Option<Handle<GpuMaterial>> = None;
+    let mut last_mesh: Option<Handle<GpuMesh>> = None;
+
+    let mut idx = 0usize;
+    while idx < draws.len() {
+        let first = draws[idx];
+        let mut end = idx + 1;
+        while end < draws.len()
+            && draws[end].pipeline_key == first.pipeline_key
+            && draws[end].material == first.material
+            && draws[end].mesh == first.mesh
+            && draws[end].submesh_index == first.submesh_index
+        {
+            end += 1;
+        }
+
+        if let Some(mesh) = meshes.get(first.mesh)
+            && let Some(mat) = materials.get(first.material)
+            && let Some(sub) = mesh.submeshes().get(first.submesh_index as usize)
+        {
+            if last_key != Some(first.pipeline_key) {
+                let pipe = pipelines.get_or_create_render(first.pipeline_key, || {
+                    build_mesh_pipeline(ctx, registry, frame_bgl, mat, first.pipeline_key)
+                })?;
+                pass.set_pipeline(&pipe);
+                last_key = Some(first.pipeline_key);
+            }
+            if last_mat != Some(first.material) {
+                pass.set_bind_group(1, mat.bind_group(), &[]);
+                last_mat = Some(first.material);
+            }
+            if last_mesh != Some(first.mesh) {
+                pass.set_vertex_buffer(0, mesh.render_vertex_buffer().slice(..));
+                pass.set_index_buffer(mesh.index_buffer().slice(..), mesh.index_format());
+                last_mesh = Some(first.mesh);
+            }
+
+            let inst_start = base_instance.saturating_add(u32::try_from(idx).unwrap_or(0));
+            let inst_end = base_instance.saturating_add(u32::try_from(end).unwrap_or(0));
+            pass.draw_indexed(sub.index_range.clone(), 0, inst_start..inst_end);
+        }
+        idx = end;
+    }
+    Ok(())
+}
+
 fn build_mesh_pipeline(
     ctx: &GpuContext,
     registry: &ShaderRegistry,
@@ -909,7 +1218,12 @@ fn build_mesh_pipeline(
     material: &GpuMaterial,
     key: RenderPipelineKey,
 ) -> Result<wgpu::RenderPipeline, RenderError> {
-    let (module, _) = registry.create_wgpu_module(ctx.device(), material.shader_id(), &[])?;
+    let defines: &[&str] = if material.is_alpha_tested() {
+        &["ALPHA_TEST"]
+    } else {
+        &[]
+    };
+    let module = registry.get_or_create_wgpu_module(ctx.device(), material.shader_id(), defines)?;
     let layout = ctx
         .device()
         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -976,6 +1290,19 @@ fn build_frame_uniforms(
     } else {
         Vec3::Y
     };
+    let res = cascade_cfg.resolution.max(64) as f32;
+    let texel_world = |vp: Mat4| -> f32 {
+        let inv_radius = Vec3::new(vp.x_axis.x, vp.y_axis.x, vp.z_axis.x)
+            .length()
+            .max(1e-6);
+        2.0 / (inv_radius * res)
+    };
+    let near = scene.camera.near.max(1e-4);
+    let far = scene.camera.far.max(near + 1e-3);
+    let log_ratio = (far / near).log2().max(1e-5);
+    let z_scale = (CLUSTER_Z as f32) / log_ratio;
+    let z_bias = -z_scale * near.log2();
+
     FrameUniforms {
         view: scene.camera.view.to_cols_array_2d(),
         proj: scene.camera.proj.to_cols_array_2d(),
@@ -1018,6 +1345,18 @@ fn build_frame_uniforms(
             cascades.view_proj[2].to_cols_array_2d(),
         ],
         cluster_counts: [CLUSTER_X, CLUSTER_Y, CLUSTER_Z, light_count],
+        cascade_texel_world: [
+            texel_world(cascades.view_proj[0]),
+            texel_world(cascades.view_proj[1]),
+            texel_world(cascades.view_proj[2]),
+            1.0 / res,
+        ],
+        cluster_params: [
+            z_scale,
+            z_bias,
+            (CLUSTER_X as f32) / (width.max(1) as f32),
+            (CLUSTER_Y as f32) / (height.max(1) as f32),
+        ],
     }
 }
 
@@ -1288,4 +1627,330 @@ fn create_skybox_bind_group(
             },
         ],
     })
+}
+
+fn create_skinning_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("mani_skinning_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(16),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+fn create_skinning_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    mesh: &GpuMesh,
+    skin: &crate::mesh_store::GpuSkinData,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("mani_skinning_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: skin.params_buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: mesh.rest_vertex_buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: skin.weights_buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: skin.bone_matrices_buffer().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: skin.skinned_vertex_buffer().as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::{Vec2, Vec4};
+    use mani_core::{MeshData, SkinWeights, StaticVertex, SubMesh};
+    use mani_gpu::{GpuConfig, RenderTargetDesc};
+
+    use crate::material_store::PbrMaterial;
+
+    use super::*;
+
+    #[test]
+    fn render_view_dispatches_skinning_compute_after_update_bones() {
+        let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
+            return;
+        };
+        let mut registry = ShaderRegistry::new();
+        let mut renderer = Renderer3D::new(&ctx, &mut registry, CascadeConfig::default()).unwrap();
+        let mut meshes = MeshStore::new();
+        let mut materials = MaterialStore::new(&ctx, renderer.builtin_shaders().pbr).unwrap();
+
+        let rest_vertices = vec![
+            StaticVertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO, Vec4::X),
+            StaticVertex::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Y, Vec2::X, Vec4::X),
+            StaticVertex::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Y, Vec2::Y, Vec4::X),
+        ];
+        let mesh_data = MeshData {
+            bounds: MeshData::compute_bounds(&rest_vertices),
+            vertices: rest_vertices.clone(),
+            skin: Some(vec![
+                SkinWeights {
+                    joints: [0, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                };
+                3
+            ]),
+            indices: vec![0, 1, 2],
+            submeshes: vec![SubMesh {
+                index_range: 0..3,
+                material_slot: 0,
+            }],
+        };
+
+        let mesh_handle = meshes.upload_skinned(&ctx, &mesh_data, 1).unwrap();
+        let mat_handle = materials.insert_pbr(&ctx, &PbrMaterial::default()).unwrap();
+
+        let shift = Vec3::new(3.0, -2.0, 5.0);
+        meshes
+            .update_bones(&ctx, mesh_handle, &[Mat4::from_translation(shift)])
+            .unwrap();
+
+        let target = RenderTarget::new(
+            &ctx,
+            RenderTargetDesc {
+                width: NonZeroU32::new(64).unwrap(),
+                height: NonZeroU32::new(64).unwrap(),
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                msaa: MsaaSamples::Off,
+                with_depth: true,
+            },
+        );
+        let mut scene = SceneFrame::default();
+        scene.draws.push(DrawItem {
+            mesh: mesh_handle,
+            submesh_index: 0,
+            material: mat_handle,
+            world_matrix: Mat4::IDENTITY,
+            cast_shadows: false,
+        });
+
+        renderer.begin_frame();
+        renderer
+            .render_view(&ctx, &registry, &meshes, &materials, &scene, &target)
+            .unwrap();
+
+        let byte_len = u64::try_from(rest_vertices.len() * size_of::<StaticVertex>()).unwrap();
+        let readback = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mani_skinning_test_readback"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let skinned_buf = meshes
+            .get(mesh_handle)
+            .unwrap()
+            .skin()
+            .unwrap()
+            .skinned_vertex_buffer();
+        encoder.copy_buffer_to_buffer(skinned_buf, 0, &readback, 0, byte_len);
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        ctx.device().poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+
+        let bytes = slice.get_mapped_range();
+        let skinned: &[StaticVertex] = bytemuck::cast_slice(&bytes);
+        for (rest, moved) in rest_vertices.iter().zip(skinned.iter()) {
+            let expected = Vec3::from_array(rest.position) + shift;
+            let actual = Vec3::from_array(moved.position);
+            assert!(
+                (actual - expected).length() < 1e-4,
+                "expected skinned position {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_view_redispatches_skinning_after_update_vertices() {
+        let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
+            return;
+        };
+        let mut registry = ShaderRegistry::new();
+        let mut renderer = Renderer3D::new(&ctx, &mut registry, CascadeConfig::default()).unwrap();
+        let mut meshes = MeshStore::new();
+        let mut materials = MaterialStore::new(&ctx, renderer.builtin_shaders().pbr).unwrap();
+
+        let rest_vertices = vec![
+            StaticVertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, Vec2::ZERO, Vec4::X),
+            StaticVertex::new(Vec3::new(1.0, 0.0, 0.0), Vec3::Y, Vec2::X, Vec4::X),
+            StaticVertex::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Y, Vec2::Y, Vec4::X),
+        ];
+        let mesh_data = MeshData {
+            bounds: MeshData::compute_bounds(&rest_vertices),
+            vertices: rest_vertices.clone(),
+            skin: Some(vec![
+                SkinWeights {
+                    joints: [0, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                };
+                3
+            ]),
+            indices: vec![0, 1, 2],
+            submeshes: vec![SubMesh {
+                index_range: 0..3,
+                material_slot: 0,
+            }],
+        };
+
+        let mesh_handle = meshes.upload_skinned(&ctx, &mesh_data, 1).unwrap();
+        let mat_handle = materials.insert_pbr(&ctx, &PbrMaterial::default()).unwrap();
+
+        let shift = Vec3::new(2.0, 1.0, -3.0);
+        meshes
+            .update_bones(&ctx, mesh_handle, &[Mat4::from_translation(shift)])
+            .unwrap();
+
+        let target = RenderTarget::new(
+            &ctx,
+            RenderTargetDesc {
+                width: NonZeroU32::new(64).unwrap(),
+                height: NonZeroU32::new(64).unwrap(),
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                msaa: MsaaSamples::Off,
+                with_depth: true,
+            },
+        );
+        let mut scene = SceneFrame::default();
+        scene.draws.push(DrawItem {
+            mesh: mesh_handle,
+            submesh_index: 0,
+            material: mat_handle,
+            world_matrix: Mat4::IDENTITY,
+            cast_shadows: false,
+        });
+
+        renderer.begin_frame();
+        renderer
+            .render_view(&ctx, &registry, &meshes, &materials, &scene, &target)
+            .unwrap();
+
+        // Update rest vertices (morph) without calling update_bones again.
+        let morph_delta = Vec3::new(0.0, 1.5, 0.25);
+        let morphed: Vec<StaticVertex> = rest_vertices
+            .iter()
+            .map(|v| {
+                let mut m = *v;
+                m.position = (Vec3::from_array(v.position) + morph_delta).to_array();
+                m
+            })
+            .collect();
+        meshes.update_vertices(&ctx, mesh_handle, &morphed).unwrap();
+
+        renderer.begin_frame();
+        renderer
+            .render_view(&ctx, &registry, &meshes, &materials, &scene, &target)
+            .unwrap();
+
+        let byte_len = u64::try_from(rest_vertices.len() * size_of::<StaticVertex>()).unwrap();
+        let readback = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mani_morph_skinning_test_readback"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let skinned_buf = meshes
+            .get(mesh_handle)
+            .unwrap()
+            .skin()
+            .unwrap()
+            .skinned_vertex_buffer();
+        encoder.copy_buffer_to_buffer(skinned_buf, 0, &readback, 0, byte_len);
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        ctx.device().poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+
+        let bytes = slice.get_mapped_range();
+        let skinned: &[StaticVertex] = bytemuck::cast_slice(&bytes);
+        for (rest, moved) in rest_vertices.iter().zip(skinned.iter()) {
+            let expected = Vec3::from_array(rest.position) + morph_delta + shift;
+            let actual = Vec3::from_array(moved.position);
+            assert!(
+                (actual - expected).length() < 1e-4,
+                "expected morphed+skinned position {expected:?}, got {actual:?}"
+            );
+        }
+    }
 }

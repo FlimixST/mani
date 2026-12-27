@@ -1,5 +1,6 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+use rustc_hash::FxHashMap;
 
 use crate::error::GpuError;
 use crate::texture::SamplerKey;
@@ -30,7 +31,11 @@ pub struct GpuContext {
     adapter: wgpu::Adapter,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    samplers: Mutex<HashMap<SamplerKey, Arc<wgpu::Sampler>>>,
+    sampler_linear_clamp: Arc<wgpu::Sampler>,
+    sampler_linear_repeat: Arc<wgpu::Sampler>,
+    sampler_nearest_clamp: Arc<wgpu::Sampler>,
+    sampler_shadow_compare: Arc<wgpu::Sampler>,
+    samplers: Mutex<FxHashMap<SamplerKey, Arc<wgpu::Sampler>>>,
     limits: wgpu::Limits,
 }
 
@@ -56,15 +61,32 @@ impl GpuContext {
         }))
         .ok_or(GpuError::AdapterNotFound)?;
 
-        let (device, queue) = request_device(&adapter, &config)?;
+        let mut effective_config = config;
+        let adapter_alignment = adapter.limits().min_uniform_buffer_offset_alignment;
+        effective_config
+            .required_limits
+            .min_uniform_buffer_offset_alignment = effective_config
+            .required_limits
+            .min_uniform_buffer_offset_alignment
+            .min(adapter_alignment);
+
+        let (device, queue) = request_device(&adapter, &effective_config)?;
         let limits = device.limits();
+        let sampler_linear_clamp = create_sampler(&device, SamplerKey::LINEAR_CLAMP);
+        let sampler_linear_repeat = create_sampler(&device, SamplerKey::LINEAR_REPEAT);
+        let sampler_nearest_clamp = create_sampler(&device, SamplerKey::NEAREST_CLAMP);
+        let sampler_shadow_compare = create_sampler(&device, SamplerKey::SHADOW_COMPARE);
 
         Ok(Self {
             instance,
             adapter,
             device: Arc::new(device),
             queue: Arc::new(queue),
-            samplers: Mutex::new(HashMap::new()),
+            sampler_linear_clamp,
+            sampler_linear_repeat,
+            sampler_nearest_clamp,
+            sampler_shadow_compare,
+            samplers: Mutex::new(FxHashMap::default()),
             limits,
         })
     }
@@ -106,6 +128,13 @@ impl GpuContext {
 
     /// Returns a cached sampler for `key`, creating it once on first request.
     pub fn sampler(&self, key: SamplerKey) -> Arc<wgpu::Sampler> {
+        match key {
+            SamplerKey::LINEAR_CLAMP => return Arc::clone(&self.sampler_linear_clamp),
+            SamplerKey::LINEAR_REPEAT => return Arc::clone(&self.sampler_linear_repeat),
+            SamplerKey::NEAREST_CLAMP => return Arc::clone(&self.sampler_nearest_clamp),
+            SamplerKey::SHADOW_COMPARE => return Arc::clone(&self.sampler_shadow_compare),
+            _ => {}
+        }
         let mut cache = self
             .samplers
             .lock()
@@ -113,20 +142,24 @@ impl GpuContext {
         if let Some(existing) = cache.get(&key) {
             return Arc::clone(existing);
         }
-        let sampler = Arc::new(self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("mani_cached_sampler"),
-            address_mode_u: key.address_u,
-            address_mode_v: key.address_v,
-            address_mode_w: key.address_w,
-            mag_filter: key.mag_filter,
-            min_filter: key.min_filter,
-            mipmap_filter: key.mipmap_filter,
-            compare: key.compare,
-            ..Default::default()
-        }));
+        let sampler = create_sampler(&self.device, key);
         cache.insert(key, Arc::clone(&sampler));
         sampler
     }
+}
+
+fn create_sampler(device: &wgpu::Device, key: SamplerKey) -> Arc<wgpu::Sampler> {
+    Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("mani_cached_sampler"),
+        address_mode_u: key.address_u,
+        address_mode_v: key.address_v,
+        address_mode_w: key.address_w,
+        mag_filter: key.mag_filter,
+        min_filter: key.min_filter,
+        mipmap_filter: key.mipmap_filter,
+        compare: key.compare,
+        ..Default::default()
+    }))
 }
 
 fn request_device(

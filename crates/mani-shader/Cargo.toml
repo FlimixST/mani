@@ -14,5 +14,6 @@ bytemuck.workspace = true
 mani-core.workspace = true
 mani-gpu.workspace = true
 naga.workspace = true
+rustc-hash.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true

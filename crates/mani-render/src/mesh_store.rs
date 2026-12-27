@@ -1,3 +1,4 @@
+use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use mani_core::{Aabb, BoundingSphere, Handle, MeshData, Pool, SkinWeights, StaticVertex, SubMesh};
 use mani_gpu::{DynamicBuffer, GpuContext};
@@ -46,6 +47,7 @@ pub const fn instance_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 pub struct MeshBufferPlan {
     pub vertex_bytes: u64,
     pub index_bytes: u64,
+    pub index_format: wgpu::IndexFormat,
     pub skin_weights_bytes: Option<u64>,
     pub skinned_vertex_bytes: Option<u64>,
     pub bone_count: u32,
@@ -68,18 +70,34 @@ impl MeshBufferPlan {
         )
         .map_err(|_| RenderError::InvalidMeshData("vertex buffer size overflow"))?;
 
-        let index_bytes = u64::try_from(
-            data.indices
-                .len()
-                .checked_mul(size_of::<u32>())
-                .ok_or(RenderError::InvalidMeshData("index buffer size overflow"))?,
-        )
-        .map_err(|_| RenderError::InvalidMeshData("index buffer size overflow"))?;
+        let use_u16 = data.vertices.len() <= usize::from(u16::MAX)
+            && data.indices.iter().all(|&idx| idx <= u32::from(u16::MAX));
+        let (index_format, index_bytes) = if use_u16 {
+            // Pad u16 index buffers to 4-byte COPY_BUFFER_ALIGNMENT.
+            let padded_len = data.indices.len().next_multiple_of(2);
+            let bytes = u64::try_from(
+                padded_len
+                    .checked_mul(size_of::<u16>())
+                    .ok_or(RenderError::InvalidMeshData("index buffer size overflow"))?,
+            )
+            .map_err(|_| RenderError::InvalidMeshData("index buffer size overflow"))?;
+            (wgpu::IndexFormat::Uint16, bytes)
+        } else {
+            let bytes = u64::try_from(
+                data.indices
+                    .len()
+                    .checked_mul(size_of::<u32>())
+                    .ok_or(RenderError::InvalidMeshData("index buffer size overflow"))?,
+            )
+            .map_err(|_| RenderError::InvalidMeshData("index buffer size overflow"))?;
+            (wgpu::IndexFormat::Uint32, bytes)
+        };
 
         match (&data.skin, bone_count) {
             (None, None) => Ok(Self {
                 vertex_bytes,
                 index_bytes,
+                index_format,
                 skin_weights_bytes: None,
                 skinned_vertex_bytes: None,
                 bone_count: 0,
@@ -90,6 +108,7 @@ impl MeshBufferPlan {
             (Some(_), None) => Ok(Self {
                 vertex_bytes,
                 index_bytes,
+                index_format,
                 skin_weights_bytes: None,
                 skinned_vertex_bytes: None,
                 bone_count: 0,
@@ -115,6 +134,7 @@ impl MeshBufferPlan {
                 Ok(Self {
                     vertex_bytes,
                     index_bytes,
+                    index_format,
                     skin_weights_bytes: Some(skin_weights_bytes),
                     skinned_vertex_bytes: Some(vertex_bytes),
                     bone_count: bones,
@@ -129,16 +149,35 @@ impl MeshBufferPlan {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct SkinParamsUniform {
+    vertex_count: u32,
+    bone_count: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+const _: () = assert!(size_of::<SkinParamsUniform>() == 16);
+
 /// Optional GPU skinning resources attached only to skinned meshes.
 #[derive(Debug)]
 pub struct GpuSkinData {
+    params_buffer: wgpu::Buffer,
     weights_buffer: wgpu::Buffer,
     bone_matrices: DynamicBuffer<[[f32; 4]; 4]>,
     skinned_vertex_buffer: wgpu::Buffer,
     bone_count: u32,
+    bone_version: u64,
+    bone_buffer_gen: u64,
 }
 
 impl GpuSkinData {
+    #[inline]
+    pub fn params_buffer(&self) -> &wgpu::Buffer {
+        &self.params_buffer
+    }
+
     #[inline]
     pub fn weights_buffer(&self) -> &wgpu::Buffer {
         &self.weights_buffer
@@ -158,6 +197,16 @@ impl GpuSkinData {
     pub const fn bone_count(&self) -> u32 {
         self.bone_count
     }
+
+    #[inline]
+    pub const fn bone_version(&self) -> u64 {
+        self.bone_version
+    }
+
+    #[inline]
+    pub const fn bone_buffer_gen(&self) -> u64 {
+        self.bone_buffer_gen
+    }
 }
 
 /// Uploaded GPU mesh with lean static vertex storage and opt-in skinning buffers.
@@ -165,8 +214,10 @@ impl GpuSkinData {
 pub struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    index_format: wgpu::IndexFormat,
     vertex_count: u32,
     index_count: u32,
+    rest_vertex_version: u64,
     submeshes: Vec<SubMesh>,
     bounds: Aabb,
     bounding_sphere: BoundingSphere,
@@ -194,6 +245,11 @@ impl GpuMesh {
     }
 
     #[inline]
+    pub const fn index_format(&self) -> wgpu::IndexFormat {
+        self.index_format
+    }
+
+    #[inline]
     pub const fn vertex_count(&self) -> u32 {
         self.vertex_count
     }
@@ -201,6 +257,11 @@ impl GpuMesh {
     #[inline]
     pub const fn index_count(&self) -> u32 {
         self.index_count
+    }
+
+    #[inline]
+    pub const fn rest_vertex_version(&self) -> u64 {
+        self.rest_vertex_version
     }
 
     #[inline]
@@ -278,10 +339,19 @@ impl MeshStore {
         handle: Handle<GpuMesh>,
         matrices: &[Mat4],
     ) -> Result<(), RenderError> {
+        if matrices.is_empty() {
+            return Err(RenderError::InvalidMeshData(
+                "bone matrices must not be empty",
+            ));
+        }
+        let active_bones = u32::try_from(matrices.len())
+            .map_err(|_| RenderError::InvalidMeshData("bone count exceeds u32::MAX"))?;
+
         let mesh = self
             .meshes
             .get_mut(handle)
             .ok_or(RenderError::InvalidMeshHandle)?;
+        let vertex_count = mesh.vertex_count;
         let skin = mesh
             .skin
             .as_mut()
@@ -291,7 +361,62 @@ impl MeshStore {
         for m in matrices {
             self.scratch_bones.push(m.to_cols_array_2d());
         }
+        let prev_cap = skin.bone_matrices.capacity();
         skin.bone_matrices.upload(ctx, &self.scratch_bones)?;
+        if skin.bone_matrices.capacity() != prev_cap {
+            skin.bone_buffer_gen = skin.bone_buffer_gen.wrapping_add(1);
+        }
+        if skin.bone_count != active_bones {
+            skin.bone_count = active_bones;
+            let params = SkinParamsUniform {
+                vertex_count,
+                bone_count: active_bones,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            ctx.queue()
+                .write_buffer(&skin.params_buffer, 0, bytemuck::bytes_of(&params));
+        }
+        skin.bone_version = skin.bone_version.wrapping_add(1);
+        if skin.bone_version == 0 {
+            skin.bone_version = 1;
+        }
+        Ok(())
+    }
+
+    /// Uploads updated rest-pose vertices (for example after CPU morph evaluation).
+    ///
+    /// For unposed skinned meshes (`bone_version == 0`), this also updates the
+    /// skinned vertex buffer directly so morphs appear before any bone upload.
+    pub fn update_vertices(
+        &mut self,
+        ctx: &GpuContext,
+        handle: Handle<GpuMesh>,
+        vertices: &[StaticVertex],
+    ) -> Result<(), RenderError> {
+        let mesh = self
+            .meshes
+            .get_mut(handle)
+            .ok_or(RenderError::InvalidMeshHandle)?;
+        if vertices.len() != mesh.vertex_count as usize {
+            return Err(RenderError::InvalidMeshData(
+                "vertex count does not match mesh",
+            ));
+        }
+
+        let bytes = bytemuck::cast_slice(vertices);
+        ctx.queue().write_buffer(&mesh.vertex_buffer, 0, bytes);
+        mesh.rest_vertex_version = mesh.rest_vertex_version.wrapping_add(1);
+        if mesh.rest_vertex_version == 0 {
+            mesh.rest_vertex_version = 1;
+        }
+
+        if let Some(skin) = &mesh.skin
+            && skin.bone_version == 0
+        {
+            ctx.queue()
+                .write_buffer(&skin.skinned_vertex_buffer, 0, bytes);
+        }
         Ok(())
     }
 
@@ -348,8 +473,25 @@ fn create_gpu_mesh(
         usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    ctx.queue()
-        .write_buffer(&index_buffer, 0, bytemuck::cast_slice(&data.indices));
+    match plan.index_format {
+        wgpu::IndexFormat::Uint16 => {
+            let mut indices_u16 = Vec::with_capacity(data.indices.len().next_multiple_of(2));
+            for &idx in &data.indices {
+                let narrow = u16::try_from(idx)
+                    .map_err(|_| RenderError::InvalidMeshData("index exceeds u16::MAX"))?;
+                indices_u16.push(narrow);
+            }
+            if indices_u16.len() % 2 != 0 {
+                indices_u16.push(0);
+            }
+            ctx.queue()
+                .write_buffer(&index_buffer, 0, bytemuck::cast_slice(&indices_u16));
+        }
+        wgpu::IndexFormat::Uint32 => {
+            ctx.queue()
+                .write_buffer(&index_buffer, 0, bytemuck::cast_slice(&data.indices));
+        }
+    }
 
     let skin = if let Some((weights, bone_count)) = skin_input {
         let weights_bytes = plan
@@ -358,6 +500,21 @@ fn create_gpu_mesh(
         let skinned_bytes = plan
             .skinned_vertex_bytes
             .ok_or(RenderError::InvalidMeshData("missing skinned vertex size"))?;
+
+        let params = SkinParamsUniform {
+            vertex_count,
+            bone_count,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let params_buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mani_mesh_skin_params"),
+            size: u64::try_from(size_of::<SkinParamsUniform>()).unwrap_or(16),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ctx.queue()
+            .write_buffer(&params_buffer, 0, bytemuck::bytes_of(&params));
 
         let weights_buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("mani_mesh_skin_weights"),
@@ -381,7 +538,8 @@ fn create_gpu_mesh(
             size: skinned_bytes,
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST,
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         ctx.queue().write_buffer(
@@ -391,10 +549,13 @@ fn create_gpu_mesh(
         );
 
         Some(GpuSkinData {
+            params_buffer,
             weights_buffer,
             bone_matrices,
             skinned_vertex_buffer,
             bone_count,
+            bone_version: 0,
+            bone_buffer_gen: 0,
         })
     } else {
         None
@@ -413,8 +574,10 @@ fn create_gpu_mesh(
     Ok(GpuMesh {
         vertex_buffer,
         index_buffer,
+        index_format: plan.index_format,
         vertex_count,
         index_count,
+        rest_vertex_version: 0,
         submeshes,
         bounds,
         bounding_sphere: bounds.bounding_sphere(),
@@ -463,9 +626,29 @@ mod tests {
         let plan = MeshBufferPlan::from_mesh_data(&mesh, None).unwrap();
         assert!(!plan.has_skinning());
         assert_eq!(plan.vertex_bytes, 3 * 48);
-        assert_eq!(plan.index_bytes, 3 * 4);
+        assert_eq!(plan.index_format, wgpu::IndexFormat::Uint16);
+        assert_eq!(plan.index_bytes, 4 * 2);
         assert_eq!(plan.skin_weights_bytes, None);
         assert_eq!(plan.skinned_vertex_bytes, None);
+    }
+
+    #[test]
+    fn mesh_plan_selects_u32_indices_above_u16_vertex_limit() {
+        let vertex = StaticVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO, Vec4::X);
+        let vertices = vec![vertex; 65_536];
+        let mesh = MeshData {
+            bounds: MeshData::compute_bounds(&vertices[..1]),
+            vertices,
+            skin: None,
+            indices: vec![0, 1, 65_535],
+            submeshes: vec![SubMesh {
+                index_range: 0..3,
+                material_slot: 0,
+            }],
+        };
+        let plan = MeshBufferPlan::from_mesh_data(&mesh, None).unwrap();
+        assert_eq!(plan.index_format, wgpu::IndexFormat::Uint32);
+        assert_eq!(plan.index_bytes, 3 * 4);
     }
 
     #[test]

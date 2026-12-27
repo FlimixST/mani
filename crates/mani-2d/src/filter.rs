@@ -2,43 +2,48 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use mani_core::{LinearColor, Version};
-use mani_gpu::{BlendMode, FrameUniformRing, GpuContext, PipelineCache, SamplerKey};
+use mani_gpu::{
+    BlendMode, FrameUniformRing, GpuContext, GpuTexture, PipelineCache, SamplerKey, TextureId,
+};
 use mani_shader::{ShaderId, ShaderRegistry};
+use rustc_hash::FxHashMap;
 
 use crate::error::Error2D;
 
 const INITIAL_UNIFORM_RING_BYTES: u64 = 16 * 1024;
+const FULLSCREEN_BG_CACHE_MAX: usize = 256;
 
 /// WGSL color grading fragment shader importing `mani::fullscreen`.
 pub const WGSL_COLOR_GRADE: &str = r#"
 // #import "mani::fullscreen"
 
-struct ColorGradeParams {
+struct ColorGradeUniform {
     brightness: f32,
     contrast: f32,
     saturation: f32,
-    exposure: f32,
-    gamma: f32,
+    exposure_scale: f32,
+    inv_gamma: f32,
     _pad0: f32,
     _pad1: f32,
     _pad2: f32,
     tint: vec4<f32>,
 };
 
-@group(0) @binding(0) var<uniform> params: ColorGradeParams;
+@group(0) @binding(0) var<uniform> params: ColorGradeUniform;
 @group(1) @binding(0) var src_tex: texture_2d<f32>;
 @group(1) @binding(1) var src_sampler: sampler;
 
 @fragment
 fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let sampled = textureSample(src_tex, src_sampler, in.uv);
-    var rgb = sampled.rgb * exp2(params.exposure);
+    var rgb = sampled.rgb * params.exposure_scale;
     rgb = (rgb - vec3<f32>(0.5)) * params.contrast + vec3<f32>(0.5) + vec3<f32>(params.brightness);
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = mix(vec3<f32>(luma), rgb, params.saturation);
     rgb = rgb * params.tint.rgb;
-    let inv_gamma = 1.0 / max(params.gamma, 0.001);
-    rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(inv_gamma));
+    if (params.inv_gamma != 1.0) {
+        rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(params.inv_gamma));
+    }
     return vec4<f32>(rgb, sampled.a * params.tint.a);
 }
 "#;
@@ -51,6 +56,18 @@ struct FullscreenPipelineKey {
     blend: BlendMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FullscreenTexKey {
+    texture_id: TextureId,
+    sampler_key: SamplerKey,
+}
+
+#[derive(Debug)]
+struct CachedFullscreenBg {
+    bind_group: Arc<wgpu::BindGroup>,
+    last_used_frame: u64,
+}
+
 /// Shared fullscreen triangle pass built on `mani::fullscreen`, [`PipelineCache`], and [`FrameUniformRing`].
 #[derive(Debug)]
 pub struct FullscreenPass {
@@ -60,6 +77,8 @@ pub struct FullscreenPass {
     pipelines: PipelineCache<FullscreenPipelineKey>,
     uniform_ring: FrameUniformRing,
     uniform_bind_group: wgpu::BindGroup,
+    texture_bind_groups: FxHashMap<FullscreenTexKey, CachedFullscreenBg>,
+    frame_index: u64,
 }
 
 impl FullscreenPass {
@@ -117,11 +136,14 @@ impl FullscreenPass {
             pipelines: PipelineCache::new(),
             uniform_ring,
             uniform_bind_group,
+            texture_bind_groups: FxHashMap::default(),
+            frame_index: 0,
         }
     }
 
     /// Resets the dynamic uniform ring for a new frame.
     pub fn begin_frame(&mut self) {
+        self.frame_index = self.frame_index.wrapping_add(1);
         self.uniform_ring.reset();
     }
 
@@ -164,7 +186,7 @@ impl FullscreenPass {
 
         let pipeline_layout = &self.pipeline_layout;
         self.pipelines.get_or_create_render(key, || {
-            let (module, _) = shaders.create_wgpu_module(ctx.device(), shader_id, &[])?;
+            let module = shaders.get_or_create_wgpu_module(ctx.device(), shader_id, &[])?;
             let pipeline = ctx
                 .device()
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -199,7 +221,7 @@ impl FullscreenPass {
         })
     }
 
-    /// Creates a texture-and-sampler bind group for group 1.
+    /// Creates an uncached texture-and-sampler bind group for group 1.
     pub fn create_texture_bind_group(
         &self,
         ctx: &GpuContext,
@@ -221,6 +243,47 @@ impl FullscreenPass {
                 },
             ],
         })
+    }
+
+    /// Returns a cached texture-and-sampler bind group keyed by `(texture_id, sampler_key)`.
+    pub fn get_or_create_texture_bind_group(
+        &mut self,
+        ctx: &GpuContext,
+        texture_id: TextureId,
+        view: &wgpu::TextureView,
+        sampler_key: SamplerKey,
+    ) -> Arc<wgpu::BindGroup> {
+        let key = FullscreenTexKey {
+            texture_id,
+            sampler_key,
+        };
+        if let Some(entry) = self.texture_bind_groups.get_mut(&key) {
+            entry.last_used_frame = self.frame_index;
+            return Arc::clone(&entry.bind_group);
+        }
+        if self.texture_bind_groups.len() >= FULLSCREEN_BG_CACHE_MAX
+            && let Some((&oldest_key, _)) = self
+                .texture_bind_groups
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_frame)
+        {
+            self.texture_bind_groups.remove(&oldest_key);
+        }
+        let bind_group = Arc::new(self.create_texture_bind_group(ctx, view, sampler_key));
+        self.texture_bind_groups.insert(
+            key,
+            CachedFullscreenBg {
+                bind_group: Arc::clone(&bind_group),
+                last_used_frame: self.frame_index,
+            },
+        );
+        bind_group
+    }
+
+    /// Removes all cached bind groups referencing `texture_id`.
+    pub fn evict_texture(&mut self, texture_id: TextureId) {
+        self.texture_bind_groups
+            .retain(|key, _| key.texture_id != texture_id);
     }
 
     /// Encodes a single fullscreen triangle draw inside an active render pass.
@@ -273,6 +336,35 @@ pub struct ColorGradeParams {
 
 const _: () = assert!(size_of::<ColorGradeParams>() == 48);
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ColorGradeUniform {
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    exposure_scale: f32,
+    inv_gamma: f32,
+    _pad: [f32; 3],
+    tint: LinearColor,
+}
+
+const _: () = assert!(size_of::<ColorGradeUniform>() == 48);
+
+impl ColorGradeUniform {
+    #[inline]
+    fn from_params(params: &ColorGradeParams) -> Self {
+        Self {
+            brightness: params.brightness,
+            contrast: params.contrast,
+            saturation: params.saturation,
+            exposure_scale: params.exposure.exp2(),
+            inv_gamma: 1.0 / params.gamma.max(0.001),
+            _pad: [0.0; 3],
+            tint: params.tint,
+        }
+    }
+}
+
 impl Default for ColorGradeParams {
     fn default() -> Self {
         Self {
@@ -320,28 +412,59 @@ impl ColorGradePass {
         blend: BlendMode,
         params: &ColorGradeParams,
     ) -> Result<(), Error2D> {
-        let uniform_offset = fullscreen.push_uniform(params)?;
+        let uniform = ColorGradeUniform::from_params(params);
+        let uniform_offset = fullscreen.push_uniform(&uniform)?;
         fullscreen.flush_uniforms(ctx);
         let pipeline =
             fullscreen.prepare_pipeline(ctx, shaders, self.shader_id, target_format, blend)?;
         let tex_bg =
             fullscreen.create_texture_bind_group(ctx, source_view, SamplerKey::LINEAR_CLAMP);
+        encode_fullscreen_pass(
+            encoder,
+            "mani_2d_color_grade_pass",
+            target_view,
+            fullscreen,
+            &pipeline,
+            &tex_bg,
+            uniform_offset,
+        );
+        Ok(())
+    }
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mani_2d_color_grade_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
-        fullscreen.draw(&mut pass, &pipeline, &tex_bg, uniform_offset);
+    /// Encodes a color grading pass from a [`GpuTexture`], reusing its cached bind group.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_texture(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        shaders: &ShaderRegistry,
+        fullscreen: &mut FullscreenPass,
+        source: &GpuTexture,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        blend: BlendMode,
+        params: &ColorGradeParams,
+    ) -> Result<(), Error2D> {
+        let uniform = ColorGradeUniform::from_params(params);
+        let uniform_offset = fullscreen.push_uniform(&uniform)?;
+        fullscreen.flush_uniforms(ctx);
+        let pipeline =
+            fullscreen.prepare_pipeline(ctx, shaders, self.shader_id, target_format, blend)?;
+        let tex_bg = fullscreen.get_or_create_texture_bind_group(
+            ctx,
+            source.id(),
+            source.view(),
+            SamplerKey::LINEAR_CLAMP,
+        );
+        encode_fullscreen_pass(
+            encoder,
+            "mani_2d_color_grade_pass",
+            target_view,
+            fullscreen,
+            &pipeline,
+            &tex_bg,
+            uniform_offset,
+        );
         Ok(())
     }
 }
@@ -405,24 +528,86 @@ impl TextureFilterPass {
         let pipeline =
             fullscreen.prepare_pipeline(ctx, shaders, self.shader_id, target_format, blend)?;
         let tex_bg = fullscreen.create_texture_bind_group(ctx, source_view, sampler_key);
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mani_2d_texture_filter_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-        });
-        fullscreen.draw(&mut pass, &pipeline, &tex_bg, uniform_offset);
+        encode_fullscreen_pass(
+            encoder,
+            "mani_2d_texture_filter_pass",
+            target_view,
+            fullscreen,
+            &pipeline,
+            &tex_bg,
+            uniform_offset,
+        );
         Ok(())
     }
+
+    /// Encodes the custom filter from a [`GpuTexture`], reusing its cached bind group.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_texture(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        shaders: &ShaderRegistry,
+        fullscreen: &mut FullscreenPass,
+        source: &GpuTexture,
+        sampler_key: SamplerKey,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        blend: BlendMode,
+        uniform_bytes: &[u8],
+    ) -> Result<(), Error2D> {
+        let payload = if uniform_bytes.is_empty() {
+            &[0u8; 16][..]
+        } else {
+            uniform_bytes
+        };
+        let uniform_offset = fullscreen.push_uniform_bytes(payload)?;
+        fullscreen.flush_uniforms(ctx);
+        let pipeline =
+            fullscreen.prepare_pipeline(ctx, shaders, self.shader_id, target_format, blend)?;
+        let tex_bg = fullscreen.get_or_create_texture_bind_group(
+            ctx,
+            source.id(),
+            source.view(),
+            sampler_key,
+        );
+        encode_fullscreen_pass(
+            encoder,
+            "mani_2d_texture_filter_pass",
+            target_view,
+            fullscreen,
+            &pipeline,
+            &tex_bg,
+            uniform_offset,
+        );
+        Ok(())
+    }
+}
+
+fn encode_fullscreen_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &'static str,
+    target_view: &wgpu::TextureView,
+    fullscreen: &FullscreenPass,
+    pipeline: &wgpu::RenderPipeline,
+    tex_bg: &wgpu::BindGroup,
+    uniform_offset: u32,
+) {
+    // LoadOp::DontCare is unsafe in wgpu 24; keep safe LoadOp::Load to preserve blended targets.
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target_view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        occlusion_query_set: None,
+        timestamp_writes: None,
+    });
+    fullscreen.draw(&mut pass, pipeline, tex_bg, uniform_offset);
 }
 
 #[cfg(test)]

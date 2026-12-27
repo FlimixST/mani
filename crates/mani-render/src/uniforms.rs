@@ -25,9 +25,13 @@ pub struct FrameUniforms {
     pub cascade_view_proj: [[[f32; 4]; 4]; CASCADE_COUNT],
     /// `xyz` = cluster grid dimensions, `w` = active dynamic light count.
     pub cluster_counts: [u32; 4],
+    /// `xyz` = world-space texel size per cascade, `w` = 1.0 / shadow_map_resolution.
+    pub cascade_texel_world: [f32; 4],
+    /// `x` = cluster_z_scale, `y` = cluster_z_bias, `z` = CLUSTER_X / width, `w` = CLUSTER_Y / height.
+    pub cluster_params: [f32; 4],
 }
 
-const _: () = assert!(size_of::<FrameUniforms>() == 560);
+const _: () = assert!(size_of::<FrameUniforms>() == 592);
 
 /// GPU representation of a dynamic point or spot light.
 #[repr(C)]
@@ -87,6 +91,16 @@ impl GpuInstance {
                 normal_mat.z_axis.z,
                 0.0,
             ],
+        }
+    }
+
+    /// Builds a shadow-only instance transform without computing the inverse normal matrix.
+    pub fn from_world_matrix_shadow_only(world: glam::Mat4) -> Self {
+        Self {
+            model: world.to_cols_array_2d(),
+            normal_col0: [0.0; 4],
+            normal_col1: [0.0; 4],
+            normal_col2: [0.0; 4],
         }
     }
 }

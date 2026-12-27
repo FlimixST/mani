@@ -102,6 +102,28 @@ pub fn rh_euler_to_mmd(quat: Quat) -> [f32; 3] {
     [-rx_rh, -ry_rh, rz_rh]
 }
 
+/// Converts MMD joint ZYX Euler angles `[rx, ry, rz]` (radians, LH, matching Bullet `setEulerZYX`)
+/// to a right-handed quaternion.
+#[inline]
+#[must_use]
+pub fn mmd_joint_euler_to_rh(euler_rad: [f32; 3]) -> Quat {
+    // Bullet builds Rz(rz) * Ry(ry) * Rx(rx); Z-mirror negates X and Y rotations while preserving Z.
+    safe_normalize_quat(Quat::from_euler(
+        EulerRot::ZYX,
+        euler_rad[2],
+        -euler_rad[1],
+        -euler_rad[0],
+    ))
+}
+
+/// Converts a right-handed quaternion to MMD joint ZYX Euler angles `[rx, ry, rz]` (radians, LH).
+#[inline]
+#[must_use]
+pub fn rh_joint_euler_to_mmd(quat: Quat) -> [f32; 3] {
+    let (rz_rh, ry_rh, rx_rh) = safe_normalize_quat(quat).to_euler(EulerRot::ZYX);
+    [-rx_rh, -ry_rh, rz_rh]
+}
+
 /// Converts MMD linear joint limits `(min, max)` to right-handed meters, reversing Z bounds.
 #[inline]
 #[must_use]
@@ -185,6 +207,14 @@ mod tests {
         let qz_euler = mmd_euler_to_rh([0.0, 0.0, angle]);
         let qz_quat = mmd_quat_to_rh([0.0, 0.0, s, c]);
         assert!(qz_euler.dot(qz_quat).abs() > 0.9999);
+
+        // Joint ZYX Euler round-trips and differs from YXZ on multi-axis rotations.
+        let joint_q = mmd_joint_euler_to_rh(euler_mmd);
+        let joint_back = rh_joint_euler_to_mmd(joint_q);
+        for i in 0..3 {
+            assert!((joint_back[i] - euler_mmd[i]).abs() < 1e-5);
+        }
+        assert!(joint_q.dot(from_euler).abs() < 0.999);
     }
 
     #[test]

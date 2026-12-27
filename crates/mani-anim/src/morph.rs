@@ -38,6 +38,7 @@ pub struct MorphTargetSet {
     target_names: Vec<String>,
     vertex_count: u32,
     vertex_ranges: Vec<Range<u32>>,
+    active_vertices: Vec<u32>,
     deltas: Vec<MorphDelta>,
 }
 
@@ -87,12 +88,20 @@ impl MorphTargetSet {
         }
 
         let mut vertex_ranges = Vec::with_capacity(vertex_len);
+        let mut active_vertices = Vec::new();
         let mut cursors = Vec::with_capacity(vertex_len);
         let mut offset = 0u32;
-        for count in counts {
+        for (vertex_idx, count) in counts.into_iter().enumerate() {
             let end = offset.checked_add(count).ok_or(AnimError::IndexOverflow {
                 context: "morph CSR prefix sum",
             })?;
+            if count > 0 {
+                let active_id =
+                    u32::try_from(vertex_idx).map_err(|_| AnimError::IndexOverflow {
+                        context: "active morph vertex index",
+                    })?;
+                active_vertices.push(active_id);
+            }
             vertex_ranges.push(offset..end);
             cursors.push(offset);
             offset = end;
@@ -126,6 +135,7 @@ impl MorphTargetSet {
             target_names,
             vertex_count,
             vertex_ranges,
+            active_vertices,
             deltas,
         })
     }
@@ -161,6 +171,12 @@ impl MorphTargetSet {
 
     #[inline]
     #[must_use]
+    pub fn active_vertices(&self) -> &[u32] {
+        &self.active_vertices
+    }
+
+    #[inline]
+    #[must_use]
     pub fn deltas(&self) -> &[MorphDelta] {
         &self.deltas
     }
@@ -185,18 +201,64 @@ impl MorphTargetSet {
             .len()
             .min(out_vertices.len())
             .min(self.vertex_ranges.len());
+        out_vertices[..count].copy_from_slice(&base_vertices[..count]);
+
         let weights = state.weights();
+        if self.active_vertices.is_empty() || !weights.iter().any(|&w| w.abs() > 1e-6) {
+            return;
+        }
+        self.apply_active_deltas(base_vertices, weights, out_vertices, count);
+    }
 
-        for i in 0..count {
-            let mut vertex = base_vertices[i];
-            let range = &self.vertex_ranges[i];
-            if range.start == range.end {
-                out_vertices[i] = vertex;
-                continue;
+    /// Evaluates morphed positions and normals only for active vertices without a full-mesh copy.
+    ///
+    /// Assumes `out_vertices` was already initialized from `base_vertices`.
+    pub fn apply_to_vertices_active_only(
+        &self,
+        base_vertices: &[StaticVertex],
+        state: &MorphState,
+        out_vertices: &mut [StaticVertex],
+    ) {
+        let count = base_vertices
+            .len()
+            .min(out_vertices.len())
+            .min(self.vertex_ranges.len());
+        if self.active_vertices.is_empty() {
+            return;
+        }
+
+        let weights = state.weights();
+        if !weights.iter().any(|&w| w.abs() > 1e-6) {
+            for &vertex_idx in &self.active_vertices {
+                let i = vertex_idx as usize;
+                if i >= count {
+                    break;
+                }
+                out_vertices[i] = base_vertices[i];
             }
+            return;
+        }
+        self.apply_active_deltas(base_vertices, weights, out_vertices, count);
+    }
 
-            let mut pos = Vec3::from_array(vertex.position);
-            let mut norm = Vec3::from_array(vertex.normal);
+    fn apply_active_deltas(
+        &self,
+        base_vertices: &[StaticVertex],
+        weights: &[f32],
+        out_vertices: &mut [StaticVertex],
+        count: usize,
+    ) {
+        for &vertex_idx in &self.active_vertices {
+            let i = vertex_idx as usize;
+            if i >= count {
+                break;
+            }
+            let base = base_vertices[i];
+            let range = &self.vertex_ranges[i];
+            let vertex = &mut out_vertices[i];
+
+            let mut pos = Vec3::from_array(base.position);
+            let mut norm = Vec3::from_array(base.normal);
             let mut touched_normal = false;
 
             for delta in &self.deltas[range.start as usize..range.end as usize] {
@@ -219,10 +281,28 @@ impl MorphTargetSet {
                 let len_sq = norm.length_squared();
                 if len_sq > 1e-12 {
                     vertex.normal = (norm / len_sq.sqrt()).to_array();
+                } else {
+                    vertex.normal = base.normal;
                 }
+            } else {
+                vertex.normal = base.normal;
             }
-            out_vertices[i] = vertex;
         }
+    }
+
+    /// Evaluates morph targets only when `state` is dirty, clearing the dirty flag on update.
+    pub fn apply_to_vertices_if_dirty(
+        &self,
+        base_vertices: &[StaticVertex],
+        state: &mut MorphState,
+        out_vertices: &mut [StaticVertex],
+    ) -> bool {
+        if !state.is_dirty() {
+            return false;
+        }
+        self.apply_to_vertices(base_vertices, state, out_vertices);
+        state.clear_dirty();
+        true
     }
 }
 
@@ -295,11 +375,43 @@ impl MorphState {
 
     /// Resets all weights to zero, marking dirty if any weight changed.
     pub fn reset(&mut self) {
+        self.reset_weights();
+    }
+
+    /// Resets all weights to zero, marking dirty if any weight was non-zero.
+    pub fn reset_weights(&mut self) {
         for slot in &mut self.weights {
             if slot.abs() > 1e-6 {
                 *slot = 0.0;
                 self.dirty = true;
+            } else if *slot != 0.0 {
+                *slot = 0.0;
             }
+        }
+    }
+
+    /// Blends weights from `other` (at `alpha == 0.0`) toward `self` (at `alpha == 1.0`).
+    pub fn blend_from(&mut self, other: &Self, alpha: f32) {
+        let t = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let count = self.weights.len().min(other.weights.len());
+        for i in 0..count {
+            let a = other.weights[i];
+            let b = self.weights[i];
+            let blended = a + (b - a) * t;
+            if (self.weights[i] - blended).abs() > 1e-6 {
+                self.weights[i] = blended;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn resize(&mut self, target_count: usize) {
+        if self.weights.len() != target_count {
+            self.weights.resize(target_count, 0.0);
         }
     }
 
@@ -388,5 +500,34 @@ mod tests {
             }],
         }];
         assert!(MorphTargetSet::build(4, &targets).is_err());
+    }
+
+    #[test]
+    fn active_only_morph_updates_and_resets_without_touching_inactive_vertices() {
+        let targets = vec![MorphTargetDef {
+            name: "raise".to_owned(),
+            deltas: vec![MorphTargetDelta {
+                vertex_index: 0,
+                position: Vec3::new(0.0, 2.0, 0.0),
+                normal: Vec3::new(1.0, 0.0, 0.0),
+            }],
+        }];
+        let set = MorphTargetSet::build(3, &targets).unwrap();
+        let base = vec![StaticVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO, Vec4::W); 3];
+        let mut out = base.clone();
+        // Sentinel on inactive vertex 1 proves active-only path does not overwrite it.
+        out[1].position = [9.0, 9.0, 9.0];
+
+        let mut state = MorphState::new(1);
+        state.set_weight(0, 0.5).unwrap();
+        set.apply_to_vertices_active_only(&base, &state, &mut out);
+        assert!((Vec3::from_array(out[0].position) - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+        assert_eq!(out[1].position, [9.0, 9.0, 9.0]);
+
+        state.reset_weights();
+        set.apply_to_vertices_active_only(&base, &state, &mut out);
+        assert_eq!(out[0].position, [0.0, 0.0, 0.0]);
+        assert_eq!(out[0].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(out[1].position, [9.0, 9.0, 9.0]);
     }
 }

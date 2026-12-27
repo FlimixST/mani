@@ -1,4 +1,4 @@
-use crate::clip::AnimationClip;
+use crate::clip::{AnimationClip, ClipCursor};
 use crate::morph::MorphState;
 use crate::skeleton::{Pose, Skeleton};
 
@@ -68,7 +68,11 @@ pub struct AnimationPlayer {
     crossfade: Option<CrossfadeState>,
     layers: Vec<AnimationLayer>,
     scratch_from: Pose,
+    scratch_from_morphs: MorphState,
     scratch_layer: Pose,
+    primary_cursor: ClipCursor,
+    crossfade_cursor: ClipCursor,
+    layer_cursors: Vec<ClipCursor>,
 }
 
 impl AnimationPlayer {
@@ -84,7 +88,11 @@ impl AnimationPlayer {
             crossfade: None,
             layers: Vec::new(),
             scratch_from: Pose::from_skeleton(skeleton),
+            scratch_from_morphs: MorphState::new(0),
             scratch_layer: Pose::from_skeleton(skeleton),
+            primary_cursor: ClipCursor::default(),
+            crossfade_cursor: ClipCursor::default(),
+            layer_cursors: Vec::new(),
         }
     }
 
@@ -111,6 +119,7 @@ impl AnimationPlayer {
             return;
         }
 
+        std::mem::swap(&mut self.crossfade_cursor, &mut self.primary_cursor);
         self.crossfade = Some(CrossfadeState {
             from_clip: prev_clip,
             from_time: self.current_time,
@@ -168,6 +177,7 @@ impl AnimationPlayer {
     pub fn add_layer(&mut self, layer: AnimationLayer) -> usize {
         let index = self.layers.len();
         self.layers.push(layer);
+        self.layer_cursors.push(ClipCursor::default());
         index
     }
 
@@ -185,6 +195,7 @@ impl AnimationPlayer {
 
     pub fn clear_layers(&mut self) {
         self.layers.clear();
+        self.layer_cursors.clear();
     }
 
     /// Advances playback timers for the primary clip, active crossfade, and all layers.
@@ -226,46 +237,101 @@ impl AnimationPlayer {
         }
     }
 
-    /// Evaluates the current animation state into `out_pose` without heap allocations.
-    pub fn evaluate(
+    /// Evaluates local bone transforms and morphs without computing world or skin matrices.
+    pub fn evaluate_local(
         &mut self,
         clips: &[AnimationClip],
         skeleton: &Skeleton,
         out_pose: &mut Pose,
         mut morph_state: Option<&mut MorphState>,
     ) {
-        match self.current_clip.and_then(|idx| clips.get(idx)) {
-            Some(clip) => {
-                clip.sample_pose(self.current_time, skeleton, out_pose);
-                if let Some(ref mut morphs) = morph_state {
-                    clip.sample_morphs(self.current_time, morphs);
-                }
+        if let Some(ref mut morphs) = morph_state {
+            morphs.reset_weights();
+        }
+
+        if let Some(clip_idx) = self.current_clip
+            && let Some(clip) = clips.get(clip_idx)
+        {
+            self.primary_cursor.sync_for_clip(clip_idx, clip);
+            clip.sample_pose_with_cursors(
+                self.current_time,
+                skeleton,
+                out_pose,
+                self.primary_cursor.bone_cursors_mut(),
+            );
+            if let Some(ref mut morphs) = morph_state {
+                clip.sample_morphs_with_cursors(
+                    self.current_time,
+                    morphs,
+                    self.primary_cursor.morph_cursors_mut(),
+                );
             }
-            None => {
-                out_pose.reset_to_rest(skeleton);
-            }
+        } else {
+            out_pose.reset_to_rest(skeleton);
         }
 
         if let Some(fade) = self.crossfade
             && let Some(from_clip) = clips.get(fade.from_clip)
         {
-            from_clip.sample_pose(fade.from_time, skeleton, &mut self.scratch_from);
+            self.crossfade_cursor
+                .sync_for_clip(fade.from_clip, from_clip);
+            from_clip.sample_pose_with_cursors(
+                fade.from_time,
+                skeleton,
+                &mut self.scratch_from,
+                self.crossfade_cursor.bone_cursors_mut(),
+            );
             let t = (fade.elapsed / fade.duration).clamp(0.0, 1.0);
             // Smoothstep easing avoids velocity pops at crossfade endpoints.
             let smooth = t * t * (3.0 - 2.0 * t);
             // Blend from `scratch_from` toward `out_pose` and write back to `out_pose`.
             blend_in_place(&self.scratch_from, out_pose, smooth);
+
+            if let Some(ref mut morphs) = morph_state {
+                self.scratch_from_morphs.resize(morphs.len());
+                self.scratch_from_morphs.reset_weights();
+                from_clip.sample_morphs_with_cursors(
+                    fade.from_time,
+                    &mut self.scratch_from_morphs,
+                    self.crossfade_cursor.morph_cursors_mut(),
+                );
+                morphs.blend_from(&self.scratch_from_morphs, smooth);
+            }
         }
 
-        for layer in &self.layers {
+        if self.layer_cursors.len() < self.layers.len() {
+            self.layer_cursors
+                .resize_with(self.layers.len(), ClipCursor::default);
+        }
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             if layer.weight <= 0.0 {
                 continue;
             }
             let Some(clip) = clips.get(layer.clip_index) else {
                 continue;
             };
-            clip.sample_pose(layer.time, skeleton, &mut self.scratch_layer);
+            let cursor = &mut self.layer_cursors[layer_idx];
+            cursor.sync_for_clip(layer.clip_index, clip);
+
             let mask = layer.bone_mask.as_deref();
+            if let Some(mask_slice) = mask {
+                clip.sample_pose_masked_with_cursors(
+                    layer.time,
+                    skeleton,
+                    &mut self.scratch_layer,
+                    mask_slice,
+                    cursor.bone_cursors_mut(),
+                );
+            } else {
+                clip.sample_pose_with_cursors(
+                    layer.time,
+                    skeleton,
+                    &mut self.scratch_layer,
+                    cursor.bone_cursors_mut(),
+                );
+            }
+
             match layer.blend_mode {
                 LayerBlendMode::Override => {
                     Pose::apply_override(out_pose, &self.scratch_layer, layer.weight, mask);
@@ -281,10 +347,20 @@ impl AnimationPlayer {
                 }
             }
             if let Some(ref mut morphs) = morph_state {
-                clip.sample_morphs(layer.time, morphs);
+                clip.sample_morphs_with_cursors(layer.time, morphs, cursor.morph_cursors_mut());
             }
         }
+    }
 
+    /// Evaluates the current animation state into `out_pose` without heap allocations.
+    pub fn evaluate(
+        &mut self,
+        clips: &[AnimationClip],
+        skeleton: &Skeleton,
+        out_pose: &mut Pose,
+        morph_state: Option<&mut MorphState>,
+    ) {
+        self.evaluate_local(clips, skeleton, out_pose, morph_state);
         out_pose.compute_matrices(skeleton);
     }
 }
@@ -422,5 +498,58 @@ mod tests {
         player.evaluate(&clips, &skeleton, &mut pose, None);
         assert!((pose.local_transforms()[0].position.x - 1.0).abs() < 1e-5);
         assert!((pose.local_transforms()[1].position.y - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn evaluate_resets_and_crossfades_morph_weights() {
+        let skeleton = test_skeleton();
+        let clips = vec![
+            AnimationClip {
+                name: "smile".to_owned(),
+                duration: 1.0,
+                bone_tracks: Vec::new(),
+                morph_tracks: vec![crate::clip::MorphTrack {
+                    target_index: 0,
+                    weights: KeyframeTrack {
+                        times: vec![0.0, 1.0],
+                        values: vec![1.0, 1.0],
+                        interpolation: Interpolation::Linear,
+                    },
+                }],
+            },
+            AnimationClip {
+                name: "blink".to_owned(),
+                duration: 1.0,
+                bone_tracks: Vec::new(),
+                morph_tracks: vec![crate::clip::MorphTrack {
+                    target_index: 1,
+                    weights: KeyframeTrack {
+                        times: vec![0.0, 1.0],
+                        values: vec![1.0, 1.0],
+                        interpolation: Interpolation::Linear,
+                    },
+                }],
+            },
+        ];
+
+        let mut pose = Pose::from_skeleton(&skeleton);
+        let mut morphs = MorphState::new(2);
+        let mut player = AnimationPlayer::new(&skeleton);
+
+        player.play(0, PlaybackMode::Loop);
+        player.evaluate_local(&clips, &skeleton, &mut pose, Some(&mut morphs));
+        assert!((morphs.weight(0).unwrap() - 1.0).abs() < 1e-5);
+        assert!(morphs.weight(1).unwrap().abs() < 1e-5);
+
+        player.blend_to(1, PlaybackMode::Loop, 1.0);
+        player.update(0.5, &clips);
+        player.evaluate_local(&clips, &skeleton, &mut pose, Some(&mut morphs));
+        assert!((morphs.weight(0).unwrap() - 0.5).abs() < 1e-5);
+        assert!((morphs.weight(1).unwrap() - 0.5).abs() < 1e-5);
+
+        player.update(0.5, &clips);
+        player.evaluate_local(&clips, &skeleton, &mut pose, Some(&mut morphs));
+        assert!(morphs.weight(0).unwrap().abs() < 1e-5);
+        assert!((morphs.weight(1).unwrap() - 1.0).abs() < 1e-5);
     }
 }

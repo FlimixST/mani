@@ -88,12 +88,10 @@ struct Particle {
     position: Vec3,
     velocity: Vec3,
     age: f32,
-    lifetime: f32,
-    size_start: f32,
-    size_end: f32,
-    color_start: LinearColor,
-    color_end: LinearColor,
+    inv_lifetime: f32,
 }
+
+const _: () = assert!(size_of::<Particle>() == 32);
 
 /// Emitter configuration for a [`ParticleSystem`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,30 +177,13 @@ impl ParticlePool {
         self.gpu_buffer.clear();
     }
 
-    fn push(&mut self, particle: Particle) -> bool {
+    fn push(&mut self, particle: Particle, gpu_particle: GpuParticle) -> bool {
         if self.particles.len() >= self.capacity {
             return false;
         }
         self.particles.push(particle);
+        self.gpu_buffer.push(gpu_particle);
         true
-    }
-
-    fn rebuild_gpu_buffer(&mut self) {
-        self.gpu_buffer.clear();
-        for p in &self.particles {
-            let t = if p.lifetime > 1e-6 {
-                (p.age / p.lifetime).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let size = p.size_start + (p.size_end - p.size_start) * t;
-            let color = p.color_start.lerp(p.color_end, t);
-            self.gpu_buffer.push(GpuParticle {
-                position: p.position.to_array(),
-                size,
-                color,
-            });
-        }
     }
 }
 
@@ -261,11 +242,17 @@ impl ParticleSystem {
     pub fn burst(&mut self, count: usize) {
         let remaining = self.pool.capacity().saturating_sub(self.pool.len());
         let to_spawn = count.min(remaining);
+        let size_start = self.config.size_start;
+        let color_start = self.config.color_start;
         for _ in 0..to_spawn {
             let particle = self.sample_particle();
-            self.pool.push(particle);
+            let gpu_particle = GpuParticle {
+                position: particle.position.to_array(),
+                size: size_start,
+                color: color_start,
+            };
+            self.pool.push(particle, gpu_particle);
         }
-        self.pool.rebuild_gpu_buffer();
     }
 
     /// Advances simulation by `dt` seconds using frame-rate-independent exponential drag.
@@ -277,17 +264,28 @@ impl ParticleSystem {
         let drag = self.config.drag.max(0.0);
         let damping = (-drag * dt).exp();
         let gravity_delta = self.config.gravity * dt;
+        let size_start = self.config.size_start;
+        let size_delta = self.config.size_end - size_start;
+        let color_start = self.config.color_start;
+        let color_end = self.config.color_end;
 
+        self.pool.gpu_buffer.clear();
         let mut i = 0;
         while i < self.pool.particles.len() {
             let p = &mut self.pool.particles[i];
             p.age += dt;
-            if p.age >= p.lifetime {
+            let t = p.age * p.inv_lifetime;
+            if t >= 1.0 {
                 self.pool.particles.swap_remove(i);
             } else {
                 p.velocity += gravity_delta;
                 p.velocity *= damping;
                 p.position += p.velocity * dt;
+                self.pool.gpu_buffer.push(GpuParticle {
+                    position: p.position.to_array(),
+                    size: size_start + size_delta * t,
+                    color: color_start.lerp(color_end, t),
+                });
                 i += 1;
             }
         }
@@ -299,15 +297,18 @@ impl ParticleSystem {
             while self.emit_accumulator >= 1.0 && spawned < remaining {
                 self.emit_accumulator -= 1.0;
                 let particle = self.sample_particle();
-                self.pool.push(particle);
+                let gpu_particle = GpuParticle {
+                    position: particle.position.to_array(),
+                    size: size_start,
+                    color: color_start,
+                };
+                self.pool.push(particle, gpu_particle);
                 spawned += 1;
             }
             if self.pool.len() >= self.pool.capacity() {
                 self.emit_accumulator = self.emit_accumulator.fract();
             }
         }
-
-        self.pool.rebuild_gpu_buffer();
     }
 
     fn sample_particle(&mut self) -> Particle {
@@ -324,11 +325,7 @@ impl ParticleSystem {
             position: self.config.origin,
             velocity: direction * speed,
             age: 0.0,
-            lifetime,
-            size_start: self.config.size_start,
-            size_end: self.config.size_end,
-            color_start: self.config.color_start,
-            color_end: self.config.color_end,
+            inv_lifetime: 1.0 / lifetime,
         }
     }
 

@@ -10,6 +10,7 @@ use mani_gpu::{
     TextureId,
 };
 use mani_shader::{ShaderId, ShaderRegistry};
+use rustc_hash::FxHashMap;
 
 use crate::error::Error2D;
 
@@ -47,15 +48,7 @@ fn vs_main(
     @builtin(instance_index) iid: u32,
 ) -> VertexOut {
     let s = sprites[iid];
-    var corner = vec2<f32>(0.0, 0.0);
-    switch vid {
-        case 0u: { corner = vec2<f32>(0.0, 0.0); }
-        case 1u: { corner = vec2<f32>(1.0, 0.0); }
-        case 2u: { corner = vec2<f32>(1.0, 1.0); }
-        case 3u: { corner = vec2<f32>(0.0, 0.0); }
-        case 4u: { corner = vec2<f32>(1.0, 1.0); }
-        default: { corner = vec2<f32>(0.0, 1.0); }
-    }
+    let corner = vec2<f32>(f32(vid & 1u), f32((vid >> 1u) & 1u));
 
     let local = (corner - s.origin_rot.xy) * s.pos_size.zw;
     let cos_r = s.origin_rot.z;
@@ -76,11 +69,7 @@ fn vs_main(
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(sprite_tex, sprite_sampler, in.uv);
-    let out_color = texel * in.color;
-    if (out_color.a <= 0.0001) {
-        discard;
-    }
-    return out_color;
+    return texel * in.color;
 }
 "#;
 
@@ -187,7 +176,7 @@ pub struct SpriteBatch {
     instance_buffer: DynamicBuffer<SpriteInstance>,
     instance_bind_group: wgpu::BindGroup,
     instance_capacity: usize,
-    bind_groups: HashMap<SpriteTextureKey, CachedSpriteBg>,
+    bind_groups: FxHashMap<SpriteTextureKey, CachedSpriteBg>,
     queued: Vec<Sprite>,
     instances: Vec<SpriteInstance>,
     runs: Vec<SpriteDrawRun>,
@@ -281,7 +270,7 @@ impl SpriteBatch {
             instance_buffer,
             instance_bind_group,
             instance_capacity,
-            bind_groups: HashMap::new(),
+            bind_groups: FxHashMap::default(),
             queued: Vec::new(),
             instances: Vec::new(),
             runs: Vec::new(),
@@ -404,7 +393,7 @@ impl SpriteBatch {
                 continue;
             };
             pass.set_bind_group(2, &entry.bind_group, &[]);
-            pass.draw(0..6, run.range.clone());
+            pass.draw(0..4, run.range.clone());
         }
     }
 
@@ -434,7 +423,7 @@ impl SpriteBatch {
         let shader_id = self.shader_id;
         let layout = &self.pipeline_layout;
         self.pipelines.get_or_create_render(key, || {
-            let (module, _) = shaders.create_wgpu_module(ctx.device(), shader_id, &[])?;
+            let module = shaders.get_or_create_wgpu_module(ctx.device(), shader_id, &[])?;
             Ok(ctx
                 .device()
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -456,7 +445,10 @@ impl SpriteBatch {
                         })],
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                     }),
-                    primitive: wgpu::PrimitiveState::default(),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
@@ -498,7 +490,11 @@ fn build_sorted_runs(
         } else {
             (sprite.uv_min.y, sprite.uv_max.y)
         };
-        let (sin_r, cos_r) = sprite.rotation.sin_cos();
+        let (sin_r, cos_r) = if sprite.rotation == 0.0 {
+            (0.0, 1.0)
+        } else {
+            sprite.rotation.sin_cos()
+        };
 
         instances.push(SpriteInstance {
             pos_size: [
@@ -535,7 +531,7 @@ fn build_sorted_runs(
 fn ensure_sprite_bind_group(
     ctx: &GpuContext,
     texture_layout: &wgpu::BindGroupLayout,
-    bind_groups: &mut HashMap<SpriteTextureKey, CachedSpriteBg>,
+    bind_groups: &mut FxHashMap<SpriteTextureKey, CachedSpriteBg>,
     frame_index: u64,
     key: SpriteTextureKey,
     gpu_tex: &GpuTexture,

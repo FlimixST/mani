@@ -8,7 +8,33 @@ use crate::error::Error2D;
 
 static NEXT_ATLAS_ID: AtomicU64 = AtomicU64::new(1);
 
-const BYTES_PER_PIXEL: usize = 4;
+const DIRTY_RECTS_MAX: usize = 16;
+
+/// Pixel format stored by a CPU [`Atlas`] and its synchronized [`GpuAtlas`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AtlasFormat {
+    #[default]
+    Rgba8,
+    R8,
+}
+
+impl AtlasFormat {
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8 => 4,
+            Self::R8 => 1,
+        }
+    }
+
+    #[inline]
+    pub const fn wgpu_format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            Self::R8 => wgpu::TextureFormat::R8Unorm,
+        }
+    }
+}
 
 /// Monotonic identifier for a CPU-backed texture atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,37 +139,57 @@ struct Shelf {
     cursor_x: u32,
 }
 
-/// Shelf-packed RGBA8 CPU texture atlas with monotonic ID and dirty-band tracking.
+/// Shelf-packed CPU texture atlas with monotonic ID and dirty sub-rect/band tracking.
 #[derive(Debug)]
 pub struct Atlas {
     id: AtlasId,
     width: u32,
     height: u32,
     padding: u32,
+    format: AtlasFormat,
     pixels: Vec<u8>,
     shelves: Vec<Shelf>,
     next_shelf_y: u32,
     tracker: DirtyTracker,
     dirty_band: Option<DirtyBand>,
+    dirty_rects: [AtlasRect; DIRTY_RECTS_MAX],
+    dirty_rect_count: u8,
+    dirty_rects_overflow: bool,
 }
 
 impl Atlas {
     /// Creates an RGBA8 atlas with 1px padding between entries to prevent filtering bleed.
     pub fn new(width: u32, height: u32) -> Result<Self, Error2D> {
-        Self::with_padding(width, height, 1)
+        Self::with_format(width, height, 1, AtlasFormat::Rgba8)
+    }
+
+    /// Creates a single-channel R8 atlas with 1px padding between entries.
+    pub fn new_r8(width: u32, height: u32) -> Result<Self, Error2D> {
+        Self::with_format(width, height, 1, AtlasFormat::R8)
     }
 
     /// Creates an RGBA8 atlas with explicit pixel padding between packed rectangles.
     pub fn with_padding(width: u32, height: u32, padding: u32) -> Result<Self, Error2D> {
+        Self::with_format(width, height, padding, AtlasFormat::Rgba8)
+    }
+
+    /// Creates an atlas with explicit pixel padding and storage format.
+    pub fn with_format(
+        width: u32,
+        height: u32,
+        padding: u32,
+        format: AtlasFormat,
+    ) -> Result<Self, Error2D> {
         if width == 0 || height == 0 {
             return Err(Error2D::InvalidDimensions { width, height });
         }
-        let byte_len = checked_rgba_len(width, height)?;
+        let byte_len = checked_pixel_len(width, height, format.bytes_per_pixel())?;
         Ok(Self {
             id: AtlasId::next(),
             width,
             height,
             padding,
+            format,
             pixels: vec![0u8; byte_len],
             shelves: Vec::new(),
             next_shelf_y: 0,
@@ -152,6 +198,9 @@ impl Atlas {
                 y_min: 0,
                 y_max: height,
             }),
+            dirty_rects: [AtlasRect::default(); DIRTY_RECTS_MAX],
+            dirty_rect_count: 0,
+            dirty_rects_overflow: true,
         })
     }
 
@@ -163,6 +212,11 @@ impl Atlas {
     #[inline]
     pub const fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    #[inline]
+    pub const fn format(&self) -> AtlasFormat {
+        self.format
     }
 
     #[inline]
@@ -185,20 +239,32 @@ impl Atlas {
         self.dirty_band
     }
 
+    /// Returns tracked dirty sub-rects when within the per-sync cap, or `None` to fall back to [`Self::dirty_band`].
+    #[inline]
+    pub fn dirty_rects(&self) -> Option<&[AtlasRect]> {
+        if self.dirty_rects_overflow || self.dirty_rect_count == 0 {
+            None
+        } else {
+            Some(&self.dirty_rects[..usize::from(self.dirty_rect_count)])
+        }
+    }
+
     #[inline]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
 
-    /// Marks the atlas clean and clears the pending dirty band.
+    /// Marks the atlas clean and clears pending dirty regions.
     pub fn mark_clean(&mut self) {
         self.dirty_band = None;
+        self.dirty_rect_count = 0;
+        self.dirty_rects_overflow = false;
         self.tracker.mark_clean();
     }
 
-    /// Returns the packed RGBA8 bytes covering `band`.
+    /// Returns the packed pixel bytes covering `band`.
     pub fn band_bytes(&self, band: DirtyBand) -> &[u8] {
-        let row_bytes = self.width as usize * BYTES_PER_PIXEL;
+        let row_bytes = self.width as usize * self.format.bytes_per_pixel();
         let y_min = band.y_min.min(self.height);
         let y_max = band.y_max.min(self.height).max(y_min);
         let start = y_min as usize * row_bytes;
@@ -258,14 +324,22 @@ impl Atlas {
         })
     }
 
-    /// Packs and copies an RGBA8 pixel block into the atlas.
+    /// Packs and copies an RGBA8 pixel block into an [`AtlasFormat::Rgba8`] atlas.
     pub fn insert_rgba(
         &mut self,
         width: u32,
         height: u32,
         rgba: &[u8],
     ) -> Result<AtlasRect, Error2D> {
-        let expected = checked_rgba_len(width, height)?;
+        let bpp = self.format.bytes_per_pixel();
+        if self.format != AtlasFormat::Rgba8 {
+            let expected = checked_pixel_len(width, height, bpp)?;
+            return Err(Error2D::AtlasPixelLengthMismatch {
+                expected,
+                actual: rgba.len(),
+            });
+        }
+        let expected = checked_pixel_len(width, height, 4)?;
         if rgba.len() != expected {
             return Err(Error2D::AtlasPixelLengthMismatch {
                 expected,
@@ -280,30 +354,28 @@ impl Atlas {
             .allocate(width, height)
             .ok_or(Error2D::AtlasFull { width, height })?;
 
-        let src_row_bytes = width as usize * BYTES_PER_PIXEL;
-        let dst_row_bytes = self.width as usize * BYTES_PER_PIXEL;
+        let src_row_bytes = width as usize * 4;
+        let dst_row_bytes = self.width as usize * 4;
         for row in 0..height as usize {
             let src_start = row * src_row_bytes;
             let dst_y = rect.y as usize + row;
-            let dst_start = dst_y * dst_row_bytes + rect.x as usize * BYTES_PER_PIXEL;
+            let dst_start = dst_y * dst_row_bytes + rect.x as usize * 4;
             self.pixels[dst_start..dst_start + src_row_bytes]
                 .copy_from_slice(&rgba[src_start..src_start + src_row_bytes]);
         }
 
-        self.mark_rows_dirty(rect.y, rect.y.saturating_add(rect.height));
+        self.mark_rect_dirty(rect);
         Ok(rect)
     }
 
-    /// Packs and expands an 8-bit alpha mask into white RGBA8 `[255, 255, 255, a]`.
+    /// Packs an 8-bit alpha mask, storing 1 byte per pixel for R8 or expanding to white RGBA8.
     pub fn insert_alpha(
         &mut self,
         width: u32,
         height: u32,
         alpha: &[u8],
     ) -> Result<AtlasRect, Error2D> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(Error2D::InvalidDimensions { width, height })?;
+        let expected = checked_pixel_len(width, height, 1)?;
         if alpha.len() != expected {
             return Err(Error2D::AtlasPixelLengthMismatch {
                 expected,
@@ -318,24 +390,37 @@ impl Atlas {
             .allocate(width, height)
             .ok_or(Error2D::AtlasFull { width, height })?;
 
-        let dst_row_bytes = self.width as usize * BYTES_PER_PIXEL;
-        for row in 0..height as usize {
-            let src_row = &alpha[row * width as usize..(row + 1) * width as usize];
-            let dst_y = rect.y as usize + row;
-            let dst_start = dst_y * dst_row_bytes + rect.x as usize * BYTES_PER_PIXEL;
-            let dst_row = &mut self.pixels[dst_start..dst_start + width as usize * BYTES_PER_PIXEL];
-            for (px, &a) in dst_row
-                .chunks_exact_mut(BYTES_PER_PIXEL)
-                .zip(src_row.iter())
-            {
-                px[0] = 255;
-                px[1] = 255;
-                px[2] = 255;
-                px[3] = a;
+        match self.format {
+            AtlasFormat::R8 => {
+                let dst_row_bytes = self.width as usize;
+                let w = width as usize;
+                for row in 0..height as usize {
+                    let src_start = row * w;
+                    let dst_y = rect.y as usize + row;
+                    let dst_start = dst_y * dst_row_bytes + rect.x as usize;
+                    self.pixels[dst_start..dst_start + w]
+                        .copy_from_slice(&alpha[src_start..src_start + w]);
+                }
+            }
+            AtlasFormat::Rgba8 => {
+                let dst_row_bytes = self.width as usize * 4;
+                let w = width as usize;
+                for row in 0..height as usize {
+                    let src_row = &alpha[row * w..(row + 1) * w];
+                    let dst_y = rect.y as usize + row;
+                    let dst_start = dst_y * dst_row_bytes + rect.x as usize * 4;
+                    let dst_row = &mut self.pixels[dst_start..dst_start + w * 4];
+                    for (px, &a) in dst_row.chunks_exact_mut(4).zip(src_row.iter()) {
+                        px[0] = 255;
+                        px[1] = 255;
+                        px[2] = 255;
+                        px[3] = a;
+                    }
+                }
             }
         }
 
-        self.mark_rows_dirty(rect.y, rect.y.saturating_add(rect.height));
+        self.mark_rect_dirty(rect);
         Ok(rect)
     }
 
@@ -344,6 +429,8 @@ impl Atlas {
         self.pixels.fill(0);
         self.shelves.clear();
         self.next_shelf_y = 0;
+        self.dirty_rect_count = 0;
+        self.dirty_rects_overflow = true;
         self.mark_rows_dirty(0, self.height);
     }
 
@@ -351,6 +438,22 @@ impl Atlas {
     #[inline]
     pub fn reset(&mut self) {
         self.clear();
+    }
+
+    fn mark_rect_dirty(&mut self, rect: AtlasRect) {
+        if rect.is_empty() {
+            return;
+        }
+        if !self.dirty_rects_overflow {
+            let count = usize::from(self.dirty_rect_count);
+            if count < DIRTY_RECTS_MAX {
+                self.dirty_rects[count] = rect;
+                self.dirty_rect_count += 1;
+            } else {
+                self.dirty_rects_overflow = true;
+            }
+        }
+        self.mark_rows_dirty(rect.y, rect.y.saturating_add(rect.height));
     }
 
     fn mark_rows_dirty(&mut self, y_min: u32, y_max: u32) {
@@ -371,27 +474,42 @@ impl Atlas {
     }
 }
 
-fn checked_rgba_len(width: u32, height: u32) -> Result<usize, Error2D> {
+fn checked_pixel_len(width: u32, height: u32, bpp: usize) -> Result<usize, Error2D> {
     (width as usize)
         .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(BYTES_PER_PIXEL))
+        .and_then(|px| px.checked_mul(bpp))
         .ok_or(Error2D::InvalidDimensions { width, height })
 }
 
-/// GPU-backed RGBA8 texture synchronized incrementally from a CPU [`Atlas`].
+/// GPU-backed texture synchronized incrementally from a CPU [`Atlas`].
 #[derive(Debug)]
 pub struct GpuAtlas {
     atlas_id: Option<AtlasId>,
+    format: AtlasFormat,
     version: Version,
     texture: GpuTexture,
     label: String,
 }
 
 impl GpuAtlas {
-    /// Creates a GPU atlas initialized with a 1x1 white fallback texture.
+    /// Creates a GPU atlas initialized with a 1x1 white RGBA8 fallback texture.
     pub fn new(ctx: &GpuContext, label: impl Into<String>) -> Self {
+        Self::new_with_format(ctx, label, AtlasFormat::Rgba8)
+    }
+
+    /// Creates a GPU atlas initialized with a 1x1 fallback texture of `format`.
+    pub fn new_with_format(
+        ctx: &GpuContext,
+        label: impl Into<String>,
+        format: AtlasFormat,
+    ) -> Self {
         let label = label.into();
-        let raw = create_atlas_texture(ctx.device(), 1, 1, &label);
+        let raw = create_atlas_texture(ctx.device(), 1, 1, format, &label);
+        let fallback_pixel: &[u8] = match format {
+            AtlasFormat::Rgba8 => &[255, 255, 255, 255],
+            AtlasFormat::R8 => &[255],
+        };
+        let bpp = u32::try_from(format.bytes_per_pixel()).unwrap_or(4);
         ctx.queue().write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &raw,
@@ -399,10 +517,10 @@ impl GpuAtlas {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &[255, 255, 255, 255],
+            fallback_pixel,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4),
+                bytes_per_row: Some(bpp),
                 rows_per_image: Some(1),
             },
             wgpu::Extent3d {
@@ -413,24 +531,29 @@ impl GpuAtlas {
         );
         Self {
             atlas_id: None,
+            format,
             version: Version::INITIAL,
             texture: GpuTexture::from_texture(raw),
             label,
         }
     }
 
-    /// Uploads the dirty row band of `atlas`, or recreates the GPU texture when ID or size changes.
+    /// Uploads dirty sub-rects or row bands of `atlas`, recreating the GPU texture when ID, size, or format changes.
     ///
     /// Returns `true` when texture data was uploaded and `false` when already in sync.
     pub fn sync(&mut self, ctx: &GpuContext, atlas: &mut Atlas) -> bool {
         let size = atlas.size();
-        let needs_recreate = self.atlas_id != Some(atlas.id()) || self.texture.size() != size;
+        let format = atlas.format();
+        let needs_recreate = self.atlas_id != Some(atlas.id())
+            || self.texture.size() != size
+            || self.format != format;
 
         if needs_recreate {
-            let raw = create_atlas_texture(ctx.device(), size.0, size.1, &self.label);
-            upload_atlas_rows(ctx.queue(), &raw, size.0, 0, size.1, atlas.pixels());
+            let raw = create_atlas_texture(ctx.device(), size.0, size.1, format, &self.label);
+            upload_atlas_rows(ctx.queue(), &raw, size.0, 0, size.1, format, atlas.pixels());
             self.texture = GpuTexture::from_texture(raw);
             self.atlas_id = Some(atlas.id());
+            self.format = format;
             self.version = atlas.version();
             atlas.mark_clean();
             return true;
@@ -440,13 +563,25 @@ impl GpuAtlas {
             return false;
         }
 
-        if let Some(band) = atlas.dirty_band() {
-            let row_count = band.row_count();
-            if row_count > 0
-                && let Some(raw) = self.texture.raw_texture()
-            {
-                let bytes = atlas.band_bytes(band);
-                upload_atlas_rows(ctx.queue(), raw, size.0, band.y_min, row_count, bytes);
+        if let Some(raw) = self.texture.raw_texture() {
+            if let Some(rects) = atlas.dirty_rects() {
+                for &rect in rects {
+                    upload_atlas_subrect(ctx.queue(), raw, size.0, rect, format, atlas.pixels());
+                }
+            } else if let Some(band) = atlas.dirty_band() {
+                let row_count = band.row_count();
+                if row_count > 0 {
+                    let bytes = atlas.band_bytes(band);
+                    upload_atlas_rows(
+                        ctx.queue(),
+                        raw,
+                        size.0,
+                        band.y_min,
+                        row_count,
+                        format,
+                        bytes,
+                    );
+                }
             }
         }
         self.version = atlas.version();
@@ -475,6 +610,11 @@ impl GpuAtlas {
     }
 
     #[inline]
+    pub const fn format(&self) -> AtlasFormat {
+        self.format
+    }
+
+    #[inline]
     pub const fn version(&self) -> Version {
         self.version
     }
@@ -484,6 +624,7 @@ fn create_atlas_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+    format: AtlasFormat,
     label: &str,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
@@ -496,7 +637,7 @@ fn create_atlas_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format: format.wgpu_format(),
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
@@ -508,8 +649,10 @@ fn upload_atlas_rows(
     width: u32,
     y_min: u32,
     row_count: u32,
+    format: AtlasFormat,
     bytes: &[u8],
 ) {
+    let bpp = u32::try_from(format.bytes_per_pixel()).unwrap_or(4);
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -524,12 +667,57 @@ fn upload_atlas_rows(
         bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width.saturating_mul(4)),
+            bytes_per_row: Some(width.saturating_mul(bpp)),
             rows_per_image: Some(row_count),
         },
         wgpu::Extent3d {
             width,
             height: row_count,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn upload_atlas_subrect(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    atlas_width: u32,
+    rect: AtlasRect,
+    format: AtlasFormat,
+    pixels: &[u8],
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let bpp = format.bytes_per_pixel();
+    let row_bytes = atlas_width as usize * bpp;
+    let start = rect.y as usize * row_bytes + rect.x as usize * bpp;
+    let Ok(bytes_per_row) = u32::try_from(row_bytes) else {
+        return;
+    };
+    if start >= pixels.len() {
+        return;
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: rect.x,
+                y: rect.y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels[start..],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(rect.height),
+        },
+        wgpu::Extent3d {
+            width: rect.width,
+            height: rect.height,
             depth_or_array_layers: 1,
         },
     );
@@ -553,12 +741,14 @@ mod tests {
         atlas.mark_clean();
         assert!(!atlas.is_dirty());
         assert_eq!(atlas.dirty_band(), None);
+        assert_eq!(atlas.dirty_rects(), None);
 
         let block_a = vec![255u8; 10 * 8 * 4];
         let rect_a = atlas.insert_rgba(10, 8, &block_a).unwrap();
         assert_eq!(rect_a.x, 0);
         assert_eq!(rect_a.y, 0);
         assert_eq!(atlas.dirty_band(), Some(DirtyBand { y_min: 0, y_max: 8 }));
+        assert_eq!(atlas.dirty_rects(), Some(&[rect_a][..]));
 
         let version_a = atlas.version();
         atlas.mark_clean();
@@ -570,6 +760,7 @@ mod tests {
         assert_eq!(rect_b.y, 0);
         assert_ne!(atlas.version(), version_a);
         assert_eq!(atlas.dirty_band(), Some(DirtyBand { y_min: 0, y_max: 6 }));
+        assert_eq!(atlas.dirty_rects(), Some(&[rect_b][..]));
 
         // Overflow returns AtlasFull, and reset recovers capacity while keeping AtlasId.
         let oversized = vec![0u8; 32 * 25 * 4];
@@ -586,6 +777,24 @@ mod tests {
         let after_reset = atlas.insert_rgba(32, 25, &oversized).unwrap();
         assert_eq!(after_reset.x, 0);
         assert_eq!(after_reset.y, 0);
+    }
+
+    #[test]
+    fn r8_atlas_stores_single_channel_and_falls_back_after_dirty_rect_cap() {
+        let mut atlas = Atlas::new_r8(64, 64).unwrap();
+        assert_eq!(atlas.format(), AtlasFormat::R8);
+        assert_eq!(atlas.pixels().len(), 64 * 64);
+        atlas.mark_clean();
+
+        for i in 0..DIRTY_RECTS_MAX {
+            let rect = atlas.insert_alpha(2, 2, &[200u8; 4]).unwrap();
+            assert_eq!(atlas.dirty_rects().map(<[_]>::len), Some(i + 1));
+            assert_eq!(atlas.pixels()[rect.y as usize * 64 + rect.x as usize], 200);
+        }
+        // Exceeding DIRTY_RECTS_MAX switches to band fallback.
+        let _ = atlas.insert_alpha(2, 2, &[100u8; 4]).unwrap();
+        assert_eq!(atlas.dirty_rects(), None);
+        assert!(atlas.dirty_band().is_some());
     }
 
     #[test]
@@ -612,15 +821,16 @@ mod tests {
         assert_eq!(gpu_atlas.size(), (16, 16));
         assert!(!gpu_atlas.sync(&ctx, &mut atlas_a));
 
-        // Partial dirty-band upload keeps the same TextureId.
+        // Partial sub-rect upload keeps the same TextureId.
         let block = vec![255u8; 4 * 4 * 4];
         atlas_a.insert_rgba(4, 4, &block).unwrap();
         assert!(gpu_atlas.sync(&ctx, &mut atlas_a));
         assert_eq!(gpu_atlas.texture_id(), id_a);
 
         // Switching to a different AtlasId recreates the GPU texture with a fresh TextureId.
-        let mut atlas_b = Atlas::new(16, 16).unwrap();
+        let mut atlas_b = Atlas::new_r8(16, 16).unwrap();
         assert!(gpu_atlas.sync(&ctx, &mut atlas_b));
         assert_ne!(gpu_atlas.texture_id(), id_a);
+        assert_eq!(gpu_atlas.format(), AtlasFormat::R8);
     }
 }

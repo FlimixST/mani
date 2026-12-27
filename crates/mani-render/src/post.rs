@@ -67,8 +67,14 @@ pub struct PingPongStep {
 ///
 /// Allocates at most two intermediate textures (`Ping` and `Pong`) regardless of stack depth.
 pub fn plan_ping_pong_steps(active_indices: &[usize]) -> Vec<PingPongStep> {
+    let mut steps = Vec::with_capacity(active_indices.len());
+    fill_ping_pong_steps(active_indices, &mut steps);
+    steps
+}
+
+fn fill_ping_pong_steps(active_indices: &[usize], out: &mut Vec<PingPongStep>) {
+    out.clear();
     let total = active_indices.len();
-    let mut steps = Vec::with_capacity(total);
     for (step_idx, &effect_index) in active_indices.iter().enumerate() {
         let input = if step_idx == 0 {
             PingPongSlot::SceneInput
@@ -84,13 +90,12 @@ pub fn plan_ping_pong_steps(active_indices: &[usize]) -> Vec<PingPongStep> {
         } else {
             PingPongSlot::Pong
         };
-        steps.push(PingPongStep {
+        out.push(PingPongStep {
             effect_index,
             input,
             output,
         });
     }
-    steps
 }
 
 /// Ordered chain of [`PostEffect`] passes with automatic [`TransientTexturePool`] ping-ponging.
@@ -98,6 +103,7 @@ pub fn plan_ping_pong_steps(active_indices: &[usize]) -> Vec<PingPongStep> {
 pub struct PostProcessStack {
     effects: Vec<Box<dyn PostEffect>>,
     scratch_active: Vec<usize>,
+    scratch_steps: Vec<PingPongStep>,
 }
 
 impl PostProcessStack {
@@ -105,6 +111,7 @@ impl PostProcessStack {
         Self {
             effects: Vec::new(),
             scratch_active: Vec::new(),
+            scratch_steps: Vec::new(),
         }
     }
 
@@ -190,9 +197,10 @@ impl PostProcessStack {
             return Ok(());
         }
 
-        let steps = plan_ping_pong_steps(&self.scratch_active);
-        let needs_ping = steps.len() >= 2;
-        let needs_pong = steps.len() >= 3;
+        fill_ping_pong_steps(&self.scratch_active, &mut self.scratch_steps);
+        let step_count = self.scratch_steps.len();
+        let needs_ping = step_count >= 2;
+        let needs_pong = step_count >= 3;
 
         let desc = TransientTextureDesc {
             width: NonZeroU32::new(width.max(1)).unwrap_or(NonZeroU32::MIN),
@@ -204,7 +212,8 @@ impl PostProcessStack {
         let ping = needs_ping.then(|| transient.acquire(ctx, desc));
         let pong = needs_pong.then(|| transient.acquire(ctx, desc));
 
-        for step in steps {
+        for idx in 0..step_count {
+            let step = self.scratch_steps[idx];
             let input_view = match step.input {
                 PingPongSlot::SceneInput => scene_input,
                 PingPongSlot::Ping => ping.as_ref().map_or(scene_input, |tex| &tex.view),
@@ -249,6 +258,7 @@ pub struct AgxTonemapEffect {
     shader_id: ShaderId,
     bgl: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
+    cached_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     pub exposure: f32,
     pub vignette_strength: f32,
     pub vignette_radius: f32,
@@ -303,6 +313,7 @@ impl AgxTonemapEffect {
             shader_id: post_agx_shader,
             bgl,
             uniform_buffer,
+            cached_bg: None,
             exposure: 1.0,
             vignette_strength: 0.0,
             vignette_radius: 0.45,
@@ -331,28 +342,32 @@ impl PostEffect for AgxTonemapEffect {
             .queue()
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
-        let bind_group = ctx
-            .ctx
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mani_post_agx_bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(ctx.input_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                ],
-            });
+        let needs_rebuild = !matches!(&self.cached_bg, Some((view, _)) if view == ctx.input_view);
+        if needs_rebuild {
+            let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
+            let bg = ctx
+                .ctx
+                .device()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mani_post_agx_bg"),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(ctx.input_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.uniform_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+            self.cached_bg = Some((ctx.input_view.clone(), bg));
+        }
 
         let key = RenderPipelineKey {
             shader_id: self.shader_id.raw(),
@@ -366,9 +381,9 @@ impl PostEffect for AgxTonemapEffect {
         let pipeline = ctx
             .pipelines
             .get_or_create_render(key, || -> Result<_, RenderError> {
-                let (module, _) =
+                let module =
                     ctx.shaders
-                        .create_wgpu_module(ctx.ctx.device(), self.shader_id, &[])?;
+                        .get_or_create_wgpu_module(ctx.ctx.device(), self.shader_id, &[])?;
                 let layout =
                     ctx.ctx
                         .device()
@@ -422,7 +437,9 @@ impl PostEffect for AgxTonemapEffect {
             occlusion_query_set: None,
         });
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        if let Some((_, ref bind_group)) = self.cached_bg {
+            pass.set_bind_group(0, bind_group, &[]);
+        }
         pass.draw(0..3, 0..1);
         Ok(())
     }

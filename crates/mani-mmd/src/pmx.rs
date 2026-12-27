@@ -18,6 +18,7 @@ use crate::morphs::{
     MmdBoneMorphOffset, MmdGroupMorphOffset, MmdMaterialMorphOffset, MmdMaterialMorphOp,
     MmdMorphData, MmdMorphEntry, MmdMorphTable, MmdUvMorphOffset,
 };
+use crate::skinning::MmdSkinKind;
 
 /// MMD sphere map blending mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -87,6 +88,7 @@ pub struct LoadedPmx {
     pub append_bones: Vec<MmdAppendBone>,
     pub materials: Vec<MmdMaterial>,
     pub texture_paths: Vec<String>,
+    pub skin_kinds: Vec<MmdSkinKind>,
     pub sdef_vertices: Vec<SdefVertex>,
     pub edge_scales: MmdEdgeScales,
     pub rigid_bodies: Vec<PmxRigidBody>,
@@ -125,7 +127,7 @@ pub fn from_pmx(model: &PmxModel, resource_dir: &Path) -> Result<LoadedPmx, MmdE
         })?;
     let bone_count = model.bones.len();
 
-    let (vertices, skin_weights, edge_scales, has_sdef) =
+    let (vertices, skin_weights, skin_kinds, edge_scales, has_sdef) =
         convert_vertices(&model.vertices, bone_count);
     let indices = convert_indices(&model.indices, model.vertices.len())?;
     let texture_paths = resolve_texture_paths(&model.textures, resource_dir);
@@ -169,6 +171,7 @@ pub fn from_pmx(model: &PmxModel, resource_dir: &Path) -> Result<LoadedPmx, MmdE
         append_bones,
         materials,
         texture_paths,
+        skin_kinds,
         sdef_vertices,
         edge_scales: MmdEdgeScales {
             scales: edge_scales,
@@ -181,17 +184,31 @@ pub fn from_pmx(model: &PmxModel, resource_dir: &Path) -> Result<LoadedPmx, MmdE
 fn convert_vertices(
     src_vertices: &[PmxVertex],
     bone_count: usize,
-) -> (Vec<StaticVertex>, Vec<SkinWeights>, Vec<f32>, bool) {
+) -> (
+    Vec<StaticVertex>,
+    Vec<SkinWeights>,
+    Vec<MmdSkinKind>,
+    Vec<f32>,
+    bool,
+) {
     let count = src_vertices.len();
     let mut vertices = Vec::with_capacity(count);
     let mut skin_weights = Vec::with_capacity(count);
+    let mut skin_kinds = Vec::with_capacity(count);
     let mut edge_scales = Vec::with_capacity(count);
     let mut has_sdef = false;
 
     for src in src_vertices {
-        if matches!(src.skinning, Skinning::Sdef { .. }) {
-            has_sdef = true;
-        }
+        let kind = match src.skinning {
+            Skinning::Sdef { .. } => {
+                has_sdef = true;
+                MmdSkinKind::Sdef
+            }
+            Skinning::Qdef { .. } => MmdSkinKind::Qdef,
+            Skinning::Bdef1 { .. } | Skinning::Bdef2 { .. } | Skinning::Bdef4 { .. } => {
+                MmdSkinKind::Lbs
+            }
+        };
         let position = mmd_pos_to_rh(src.position);
         let raw_normal = mmd_dir_to_rh(src.normal);
         let normal = raw_normal.try_normalize().unwrap_or(Vec3::Y);
@@ -199,6 +216,7 @@ fn convert_vertices(
 
         vertices.push(StaticVertex::new(position, normal, uv, Vec4::W));
         skin_weights.push(pack_skinning(src.skinning, bone_count));
+        skin_kinds.push(kind);
         edge_scales.push(if src.edge_scale.is_finite() {
             src.edge_scale.max(0.0)
         } else {
@@ -206,7 +224,7 @@ fn convert_vertices(
         });
     }
 
-    (vertices, skin_weights, edge_scales, has_sdef)
+    (vertices, skin_weights, skin_kinds, edge_scales, has_sdef)
 }
 
 fn convert_indices(src_indices: &[u32], vertex_count: usize) -> Result<Vec<u32>, MmdError> {
@@ -298,7 +316,7 @@ fn convert_materials(
             double_sided: mat.flags.double_sided,
             cast_shadow: mat.flags.self_shadow_map,
             receive_shadow: mat.flags.self_shadow,
-            draw_edge: mat.flags.draw_edge && edge_size_meters > 0.0 && mat.edge_color[3] > 0.0,
+            draw_edge: mat.flags.draw_edge,
             edge_color: mat.edge_color,
             edge_size_meters,
             albedo_texture,
@@ -517,18 +535,18 @@ fn resolve_bone_index_u32(raw: i32, bone_count: usize) -> Option<u32> {
 
 fn extract_ik_chains(src_bones: &[rmmd::pmx::Bone]) -> Vec<MmdIkChain> {
     let bone_count = src_bones.len();
-    let mut ordered: Vec<(i32, usize, &rmmd::pmx::IkData)> = Vec::new();
+    let mut ordered: Vec<(bool, i32, usize, &rmmd::pmx::IkData)> = Vec::new();
     for (idx, bone) in src_bones.iter().enumerate() {
         if bone.flags.ik
             && let Some(ik) = bone.ik.as_ref()
         {
-            ordered.push((bone.layer, idx, ik));
+            ordered.push((bone.flags.after_physics, bone.layer, idx, ik));
         }
     }
-    ordered.sort_by_key(|&(layer, idx, _)| (layer, idx));
+    ordered.sort_by_key(|&(after_physics, layer, idx, _)| (after_physics, layer, idx));
 
     let mut chains = Vec::with_capacity(ordered.len());
-    for (_, bone_idx, ik) in ordered {
+    for (after_physics, layer, bone_idx, ik) in ordered {
         let Ok(ik_bone_index) = u32::try_from(bone_idx) else {
             continue;
         };
@@ -579,6 +597,8 @@ fn extract_ik_chains(src_bones: &[rmmd::pmx::Bone]) -> Vec<MmdIkChain> {
                 effector_bone_index,
                 loop_count,
                 max_angle_rad,
+                layer,
+                after_physics,
                 links,
             });
         }
@@ -612,6 +632,9 @@ fn extract_append_bones(src_bones: &[rmmd::pmx::Bone]) -> Vec<MmdAppendBone> {
             factor,
             inherit_rotation: bone.flags.inherit_rotation,
             inherit_translation: bone.flags.inherit_translation,
+            layer: bone.layer,
+            after_physics: bone.flags.after_physics,
+            inherit_local: bone.flags.inherit_local,
         });
     }
     append_bones
@@ -630,23 +653,13 @@ fn build_morph_table(
         let name = pick_name(&morph.name_jp, &morph.name_en);
         let (vertex_target_index, data) = match &morph.data {
             PmxMorphData::Vertex(_) => (u32::try_from(morph_idx).ok(), MmdMorphData::Vertex),
-            PmxMorphData::Group(items) | PmxMorphData::Flip(items) => {
-                let mut offsets = Vec::with_capacity(items.len());
-                for item in items {
-                    let Ok(child_idx) = usize::try_from(item.morph_index) else {
-                        continue;
-                    };
-                    if child_idx < morph_count
-                        && child_idx != morph_idx
-                        && let Ok(child_u32) = u32::try_from(child_idx)
-                    {
-                        offsets.push(MmdGroupMorphOffset {
-                            morph_index: child_u32,
-                            weight: sanitize_finite(item.weight),
-                        });
-                    }
-                }
+            PmxMorphData::Group(items) => {
+                let offsets = convert_group_offsets(items, morph_idx, morph_count);
                 (None, MmdMorphData::Group(offsets))
+            }
+            PmxMorphData::Flip(items) => {
+                let offsets = convert_group_offsets(items, morph_idx, morph_count);
+                (None, MmdMorphData::Flip(offsets))
             }
             PmxMorphData::Bone(items) => {
                 let mut offsets = Vec::with_capacity(items.len());
@@ -699,6 +712,29 @@ fn build_morph_table(
     }
 
     MmdMorphTable::new(entries)
+}
+
+fn convert_group_offsets(
+    items: &[rmmd::pmx::GroupMorphOffset],
+    self_idx: usize,
+    morph_count: usize,
+) -> Vec<MmdGroupMorphOffset> {
+    let mut offsets = Vec::with_capacity(items.len());
+    for item in items {
+        let Ok(child_idx) = usize::try_from(item.morph_index) else {
+            continue;
+        };
+        if child_idx < morph_count
+            && child_idx != self_idx
+            && let Ok(child_u32) = u32::try_from(child_idx)
+        {
+            offsets.push(MmdGroupMorphOffset {
+                morph_index: child_u32,
+                weight: sanitize_finite(item.weight),
+            });
+        }
+    }
+    offsets
 }
 
 fn convert_material_morph_offsets(

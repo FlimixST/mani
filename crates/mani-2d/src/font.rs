@@ -1,6 +1,6 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::borrow::{Borrow, Cow};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use glam::Vec2;
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
@@ -10,6 +10,7 @@ use parley::{
     FontVariations, FontWeight, GenericFamily, GlyphRun, Layout, LayoutContext, LineHeight,
     PositionedLayoutItem, StyleProperty,
 };
+use rustc_hash::FxHashMap;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content as SwashImageContent};
 use swash::zeno::{Format as ZenoFormat, Vector as ZenoVector};
 
@@ -108,7 +109,154 @@ pub struct ShapedText {
     pub metrics: TextMetrics,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Eq)]
+struct InlineVariations {
+    items: [([u8; 4], i32); VARIATION_AXES_MAX],
+    len: u8,
+}
+
+impl InlineVariations {
+    fn from_style(style: &TextStyle) -> Self {
+        let mut items = [([0u8; 4], 0i32); VARIATION_AXES_MAX];
+        let mut len = 0usize;
+        for v in style.variations.iter().take(VARIATION_AXES_MAX) {
+            items[len] = (v.tag, quantize_signed_tenths(v.value));
+            len += 1;
+        }
+        Self {
+            items,
+            len: u8::try_from(len).unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[([u8; 4], i32)] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl PartialEq for InlineVariations {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Hash for InlineVariations {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq)]
+struct InlineCoords {
+    items: [i16; VARIATION_AXES_MAX],
+    len: u8,
+}
+
+impl InlineCoords {
+    fn from_bits_iter(coords: impl IntoIterator<Item = i16>) -> Self {
+        let mut items = [0i16; VARIATION_AXES_MAX];
+        let mut len = 0usize;
+        for bits in coords.into_iter().take(VARIATION_AXES_MAX) {
+            items[len] = bits;
+            len += 1;
+        }
+        Self {
+            items,
+            len: u8::try_from(len).unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[i16] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+impl PartialEq for InlineCoords {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Hash for InlineCoords {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TextCacheKeyView<'a> {
+    text: &'a str,
+    font_size_tenths: u32,
+    line_height_tenths: u32,
+    max_width_tenths: Option<u32>,
+    weight: u16,
+    italic: bool,
+    family: Option<&'a str>,
+    variations: InlineVariations,
+}
+
+impl<'a> TextCacheKeyView<'a> {
+    fn from_parts(text: &'a str, style: &'a TextStyle) -> Self {
+        Self {
+            text,
+            font_size_tenths: quantize_tenths(style.font_size),
+            line_height_tenths: quantize_tenths(style.line_height),
+            max_width_tenths: style.max_width.map(quantize_tenths),
+            weight: style.clamped_weight(),
+            italic: style.italic,
+            family: style.family.as_deref(),
+            variations: InlineVariations::from_style(style),
+        }
+    }
+
+    fn to_owned_key(self) -> TextCacheKey {
+        TextCacheKey {
+            text: self.text.to_owned(),
+            font_size_tenths: self.font_size_tenths,
+            line_height_tenths: self.line_height_tenths,
+            max_width_tenths: self.max_width_tenths,
+            weight: self.weight,
+            italic: self.italic,
+            family: self.family.map(str::to_owned),
+            variations: self.variations,
+        }
+    }
+}
+
+trait TextCacheKeyRef {
+    fn key_view(&self) -> TextCacheKeyView<'_>;
+}
+
+impl TextCacheKeyRef for TextCacheKeyView<'_> {
+    #[inline]
+    fn key_view(&self) -> TextCacheKeyView<'_> {
+        *self
+    }
+}
+
+impl PartialEq for dyn TextCacheKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_view() == other.key_view()
+    }
+}
+
+impl Eq for dyn TextCacheKeyRef + '_ {}
+
+impl Hash for dyn TextCacheKeyRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_view().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, Eq)]
 struct TextCacheKey {
     text: String,
     font_size_tenths: u32,
@@ -117,38 +265,67 @@ struct TextCacheKey {
     weight: u16,
     italic: bool,
     family: Option<String>,
-    variations: Vec<([u8; 4], i32)>,
+    variations: InlineVariations,
 }
 
 impl TextCacheKey {
+    #[cfg(test)]
     fn from_parts(text: &str, style: &TextStyle) -> Self {
-        let variations = style
-            .variations
-            .iter()
-            .take(VARIATION_AXES_MAX)
-            .map(|v| (v.tag, quantize_signed_tenths(v.value)))
-            .collect();
-        Self {
-            text: text.to_owned(),
-            font_size_tenths: quantize_tenths(style.font_size),
-            line_height_tenths: quantize_tenths(style.line_height),
-            max_width_tenths: style.max_width.map(quantize_tenths),
-            weight: style.clamped_weight(),
-            italic: style.italic,
-            family: style.family.clone(),
-            variations,
+        TextCacheKeyView::from_parts(text, style).to_owned_key()
+    }
+}
+
+impl TextCacheKeyRef for TextCacheKey {
+    #[inline]
+    fn key_view(&self) -> TextCacheKeyView<'_> {
+        TextCacheKeyView {
+            text: self.text.as_str(),
+            font_size_tenths: self.font_size_tenths,
+            line_height_tenths: self.line_height_tenths,
+            max_width_tenths: self.max_width_tenths,
+            weight: self.weight,
+            italic: self.italic,
+            family: self.family.as_deref(),
+            variations: self.variations,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+impl<'a> Borrow<dyn TextCacheKeyRef + 'a> for TextCacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn TextCacheKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for TextCacheKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_view() == other.key_view()
+    }
+}
+
+impl Hash for TextCacheKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_view().hash(state);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedTextEntry {
+    shaped: ShapedText,
+    last_used: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphCacheKey {
     font_id: u64,
     font_index: u32,
     font_size_tenths: u32,
     glyph_id: u16,
     subpx_bin: u8,
-    normalized_coords: Vec<i16>,
+    normalized_coords: InlineCoords,
 }
 
 struct GlyphRasterRequest<'a> {
@@ -157,7 +334,7 @@ struct GlyphRasterRequest<'a> {
     font_size_tenths: u32,
     glyph_id: u16,
     subpx_bin: u8,
-    normalized_coords: &'a [i16],
+    normalized_coords: InlineCoords,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,9 +354,12 @@ pub struct FontAtlas {
     scale_cx: ScaleContext,
     atlas: Atlas,
     color_atlas: Atlas,
-    glyph_cache: HashMap<GlyphCacheKey, CachedGlyph>,
-    text_cache: HashMap<TextCacheKey, ShapedText>,
+    color_atlas_dims: (u32, u32),
+    color_atlas_allocated: bool,
+    glyph_cache: FxHashMap<GlyphCacheKey, CachedGlyph>,
+    text_cache: FxHashMap<TextCacheKey, CachedTextEntry>,
     max_text_cache_entries: usize,
+    cache_clock: u64,
 }
 
 impl fmt::Debug for FontAtlas {
@@ -189,6 +369,7 @@ impl fmt::Debug for FontAtlas {
             .field("atlas_size", &self.atlas.size())
             .field("color_atlas_id", &self.color_atlas.id())
             .field("color_atlas_size", &self.color_atlas.size())
+            .field("color_atlas_allocated", &self.color_atlas_allocated)
             .field("glyph_count", &self.glyph_cache.len())
             .field("text_cache_count", &self.text_cache.len())
             .finish()
@@ -198,24 +379,28 @@ impl fmt::Debug for FontAtlas {
 impl FontAtlas {
     /// Creates a font atlas backed by system fonts discovered by `parley`.
     pub fn new(atlas_width: u32, atlas_height: u32) -> Result<Self, Error2D> {
-        let atlas = Atlas::new(atlas_width, atlas_height)?;
-        let color_atlas = Atlas::new(atlas_width, atlas_height)?;
+        let atlas = Atlas::new_r8(atlas_width, atlas_height)?;
+        // Defer full RGBA color atlas allocation until the first color glyph is needed.
+        let color_atlas = Atlas::new(1, 1)?;
         Ok(Self {
             font_cx: FontContext::new(),
             layout_cx: LayoutContext::new(),
             scale_cx: ScaleContext::new(),
             atlas,
             color_atlas,
-            glyph_cache: HashMap::new(),
-            text_cache: HashMap::new(),
+            color_atlas_dims: (atlas_width, atlas_height),
+            color_atlas_allocated: false,
+            glyph_cache: FxHashMap::default(),
+            text_cache: FxHashMap::default(),
             max_text_cache_entries: DEFAULT_TEXT_CACHE_MAX,
+            cache_clock: 0,
         })
     }
 
     /// Creates a font atlas with an empty font collection for explicit font loading.
     pub fn new_empty(atlas_width: u32, atlas_height: u32) -> Result<Self, Error2D> {
-        let atlas = Atlas::new(atlas_width, atlas_height)?;
-        let color_atlas = Atlas::new(atlas_width, atlas_height)?;
+        let atlas = Atlas::new_r8(atlas_width, atlas_height)?;
+        let color_atlas = Atlas::new(1, 1)?;
         let font_cx = FontContext {
             collection: Collection::new(CollectionOptions {
                 shared: false,
@@ -229,9 +414,12 @@ impl FontAtlas {
             scale_cx: ScaleContext::new(),
             atlas,
             color_atlas,
-            glyph_cache: HashMap::new(),
-            text_cache: HashMap::new(),
+            color_atlas_dims: (atlas_width, atlas_height),
+            color_atlas_allocated: false,
+            glyph_cache: FxHashMap::default(),
+            text_cache: FxHashMap::default(),
             max_text_cache_entries: DEFAULT_TEXT_CACHE_MAX,
+            cache_clock: 0,
         })
     }
 
@@ -269,22 +457,36 @@ impl FontAtlas {
         &mut self.atlas
     }
 
+    /// Returns `true` once the full-size RGBA color glyph atlas has been allocated.
+    #[inline]
+    pub const fn has_color_atlas(&self) -> bool {
+        self.color_atlas_allocated
+    }
+
     /// Returns the dedicated RGBA atlas holding color emoji and bitmap glyphs.
     #[inline]
     pub fn color_atlas(&self) -> &Atlas {
         &self.color_atlas
     }
 
-    /// Returns a mutable reference to the dedicated RGBA color glyph atlas.
+    /// Returns a mutable reference to the dedicated RGBA color glyph atlas, allocating it on first access.
     #[inline]
     pub fn color_atlas_mut(&mut self) -> &mut Atlas {
+        if !self.color_atlas_allocated
+            && let Ok(full) = Atlas::new(self.color_atlas_dims.0, self.color_atlas_dims.1)
+        {
+            self.color_atlas = full;
+            self.color_atlas_allocated = true;
+        }
         &mut self.color_atlas
     }
 
     /// Clears all cached glyphs and shaped runs and resets both backing atlases.
     pub fn reset_atlas(&mut self) {
         self.atlas.reset();
-        self.color_atlas.reset();
+        if self.color_atlas_allocated {
+            self.color_atlas.reset();
+        }
         self.glyph_cache.clear();
         self.text_cache.clear();
     }
@@ -299,6 +501,12 @@ impl FontAtlas {
                 line_count: 0,
             };
         }
+        let view = TextCacheKeyView::from_parts(text, style);
+        if let Some(entry) = self.text_cache.get_mut(&view as &dyn TextCacheKeyRef) {
+            self.cache_clock = self.cache_clock.wrapping_add(1);
+            entry.last_used = self.cache_clock;
+            return entry.shaped.metrics;
+        }
         let layout = self.build_layout(text, style);
         measure_layout(&layout, fallback_line_height)
     }
@@ -309,42 +517,55 @@ impl FontAtlas {
         text: &str,
         style: &TextStyle,
     ) -> Result<&ShapedText, Error2D> {
-        let key = TextCacheKey::from_parts(text, style);
-        if self.text_cache.contains_key(&key) {
-            return self.text_cache.get(&key).ok_or(Error2D::AtlasFull {
-                width: 0,
-                height: 0,
-            });
-        }
+        let view = TextCacheKeyView::from_parts(text, style);
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        let clock = self.cache_clock;
 
-        if self.text_cache.len() >= self.max_text_cache_entries {
-            self.text_cache.clear();
-        }
-
-        let shaped = match self.shape_uncached(text, style) {
-            Ok(shaped) => shaped,
-            Err(Error2D::AtlasFull { .. }) => {
-                // Evict stale glyphs on overflow and retry once on a clean atlas.
-                self.reset_atlas();
-                self.shape_uncached(text, style)?
-            }
-            Err(err) => return Err(err),
+        let hit = if let Some(entry) = self.text_cache.get_mut(&view as &dyn TextCacheKeyRef) {
+            entry.last_used = clock;
+            true
+        } else {
+            false
         };
 
-        self.text_cache.insert(key.clone(), shaped);
-        self.text_cache.get(&key).ok_or(Error2D::AtlasFull {
-            width: 0,
-            height: 0,
-        })
+        if !hit {
+            if self.text_cache.len() >= self.max_text_cache_entries {
+                evict_oldest_text_entries(&mut self.text_cache);
+            }
+
+            let shaped = match self.shape_uncached(text, style) {
+                Ok(shaped) => shaped,
+                Err(Error2D::AtlasFull { .. }) => {
+                    // Evict stale glyphs on overflow and retry once on a clean atlas.
+                    self.reset_atlas();
+                    self.shape_uncached(text, style)?
+                }
+                Err(err) => return Err(err),
+            };
+
+            let owned_key = view.to_owned_key();
+            self.text_cache.insert(
+                owned_key,
+                CachedTextEntry {
+                    shaped,
+                    last_used: clock,
+                },
+            );
+        }
+
+        self.text_cache
+            .get(&view as &dyn TextCacheKeyRef)
+            .map(|entry| &entry.shaped)
+            .ok_or(Error2D::AtlasFull {
+                width: 0,
+                height: 0,
+            })
     }
 
     fn build_layout(&mut self, text: &str, style: &TextStyle) -> Layout<()> {
         let font_size = style.font_size.max(1.0);
         let line_height = style.line_height.max(font_size);
-        let parley_vars: Vec<ParleyVariation> = effective_variations(style)
-            .into_iter()
-            .map(|v| ParleyVariation::new(ParleyTag::new(&v.tag), v.value))
-            .collect();
+        let (parley_vars, var_len) = collect_parley_variations(style);
 
         let mut builder = self
             .layout_cx
@@ -374,9 +595,9 @@ impl FontAtlas {
             )));
         }
 
-        if !parley_vars.is_empty() {
+        if var_len > 0 {
             builder.push_default(StyleProperty::FontVariations(FontVariations::from(
-                parley_vars.as_slice(),
+                &parley_vars[..var_len],
             )));
         }
 
@@ -422,11 +643,8 @@ impl FontAtlas {
         let font = run.font();
         let font_size = run.font_size();
         let font_size_tenths = quantize_tenths(font_size);
-        let coords: Vec<i16> = run
-            .normalized_coords()
-            .iter()
-            .map(|c| c.to_bits())
-            .collect();
+        let coords =
+            InlineCoords::from_bits_iter(run.normalized_coords().iter().map(|c| c.to_bits()));
 
         for glyph in glyph_run.positioned_glyphs() {
             let Ok(glyph_id) = u16::try_from(glyph.id) else {
@@ -440,7 +658,7 @@ impl FontAtlas {
                 font_size_tenths,
                 glyph_id,
                 subpx_bin,
-                normalized_coords: &coords,
+                normalized_coords: coords,
             };
             let Some(cached) = self.rasterize_glyph(&req)? else {
                 continue;
@@ -469,7 +687,7 @@ impl FontAtlas {
             font_size_tenths: req.font_size_tenths,
             glyph_id: req.glyph_id,
             subpx_bin: req.subpx_bin,
-            normalized_coords: req.normalized_coords.to_vec(),
+            normalized_coords: req.normalized_coords,
         };
         if let Some(&cached) = self.glyph_cache.get(&key) {
             return Ok(Some(cached));
@@ -486,7 +704,7 @@ impl FontAtlas {
             .builder(font_ref)
             .size(req.font_size)
             .hint(true)
-            .normalized_coords(req.normalized_coords)
+            .normalized_coords(req.normalized_coords.as_slice())
             .build();
         let Some(image) = Render::new(&[
             Source::ColorOutline(0),
@@ -538,6 +756,11 @@ impl FontAtlas {
         match content {
             SwashImageContent::Mask => Ok((self.atlas.insert_alpha(width, height, data)?, false)),
             SwashImageContent::Color => {
+                if !self.color_atlas_allocated {
+                    self.color_atlas =
+                        Atlas::new(self.color_atlas_dims.0, self.color_atlas_dims.1)?;
+                    self.color_atlas_allocated = true;
+                }
                 Ok((self.color_atlas.insert_rgba(width, height, data)?, true))
             }
             SwashImageContent::SubpixelMask => {
@@ -555,19 +778,53 @@ impl FontAtlas {
     }
 }
 
-fn effective_variations(style: &TextStyle) -> Vec<FontVariation> {
-    let mut out: Vec<FontVariation> = style
-        .variations
-        .iter()
-        .copied()
-        .filter(|v| v.value.is_finite())
-        .take(VARIATION_AXES_MAX)
-        .collect();
-    let weight = style.clamped_weight();
-    if weight != FONT_WEIGHT_DEFAULT && !out.iter().any(|v| v.tag == *b"wght") {
-        out.push(FontVariation::weight(f32::from(weight)));
+fn evict_oldest_text_entries(cache: &mut FxHashMap<TextCacheKey, CachedTextEntry>) {
+    let len = cache.len();
+    if len == 0 {
+        return;
     }
-    out
+    let evict_count = (len / 4).max(1);
+    let mut stamps: Vec<u64> = cache.values().map(|e| e.last_used).collect();
+    let (_, threshold, _) = stamps.select_nth_unstable(evict_count.min(len - 1));
+    let cutoff = *threshold;
+    cache.retain(|_, entry| entry.last_used > cutoff);
+}
+
+fn collect_parley_variations(style: &TextStyle) -> ([ParleyVariation; VARIATION_AXES_MAX], usize) {
+    let mut out = [ParleyVariation::new(ParleyTag::new(b"wght"), 400.0); VARIATION_AXES_MAX];
+    let mut len = 0usize;
+    let mut has_wght = false;
+
+    for v in &style.variations {
+        if len >= VARIATION_AXES_MAX {
+            break;
+        }
+        if !v.value.is_finite() {
+            continue;
+        }
+        if v.tag == *b"wght" {
+            has_wght = true;
+        }
+        out[len] = ParleyVariation::new(ParleyTag::new(&v.tag), v.value);
+        len += 1;
+    }
+
+    let weight = style.clamped_weight();
+    if weight != FONT_WEIGHT_DEFAULT && !has_wght && len < VARIATION_AXES_MAX {
+        out[len] = ParleyVariation::new(ParleyTag::new(b"wght"), f32::from(weight));
+        len += 1;
+    }
+
+    (out, len)
+}
+
+#[cfg(test)]
+fn effective_variations(style: &TextStyle) -> Vec<FontVariation> {
+    let (vars, len) = collect_parley_variations(style);
+    vars[..len]
+        .iter()
+        .map(|v| FontVariation::new(v.tag.to_bytes(), v.value))
+        .collect()
 }
 
 fn measure_layout(layout: &Layout<()>, fallback_line_height: f32) -> TextMetrics {
@@ -635,6 +892,8 @@ fn quantize_tenths(value: f32) -> u32 {
 mod tests {
     use std::collections::HashSet;
 
+    use crate::atlas::AtlasFormat;
+
     use super::*;
 
     #[test]
@@ -699,10 +958,15 @@ mod tests {
     #[test]
     fn color_atlas_stores_rgba_independently_and_resets_with_font_atlas() {
         let mut fonts = FontAtlas::new_empty(32, 32).unwrap();
+        assert_eq!(fonts.atlas().format(), AtlasFormat::R8);
+        assert!(!fonts.has_color_atlas());
+        assert_eq!(fonts.color_atlas().size(), (1, 1));
         assert_ne!(fonts.atlas().id(), fonts.color_atlas().id());
 
         fonts.atlas_mut().mark_clean();
         fonts.color_atlas_mut().mark_clean();
+        assert!(fonts.has_color_atlas());
+        assert_eq!(fonts.color_atlas().size(), (32, 32));
 
         // 2x2 RGBA bitmap with distinct color channels.
         let emoji_rgba = [
@@ -731,6 +995,31 @@ mod tests {
         assert!(fonts.atlas().is_dirty());
         assert!(fonts.color_atlas().is_dirty());
         assert!(fonts.color_atlas().pixels().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn text_cache_eviction_removes_oldest_quarter_not_all_entries() {
+        let mut cache: FxHashMap<TextCacheKey, CachedTextEntry> = FxHashMap::default();
+        let style = TextStyle::default();
+        for i in 0..16u64 {
+            let key = TextCacheKey::from_parts(&format!("item_{i}"), &style);
+            cache.insert(
+                key,
+                CachedTextEntry {
+                    shaped: ShapedText {
+                        glyphs: Vec::new(),
+                        metrics: TextMetrics::default(),
+                    },
+                    last_used: i,
+                },
+            );
+        }
+        evict_oldest_text_entries(&mut cache);
+        assert_eq!(cache.len(), 11);
+        let newest = TextCacheKeyView::from_parts("item_15", &style);
+        assert!(cache.contains_key(&newest as &dyn TextCacheKeyRef));
+        let oldest = TextCacheKeyView::from_parts("item_0", &style);
+        assert!(!cache.contains_key(&oldest as &dyn TextCacheKeyRef));
     }
 
     #[test]

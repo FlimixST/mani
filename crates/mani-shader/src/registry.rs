@@ -1,13 +1,16 @@
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use mani_core::Version;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::builtin::register_builtins;
 use crate::error::ShaderError;
 use crate::reflect::{ShaderReflection, validate_and_reflect};
+
+type ShaderCacheKey = (ShaderId, Version, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ShaderId(u64);
@@ -41,8 +44,10 @@ struct ShaderEntry {
 /// specialization, CPU-side `naga` validation, and optional file-based hot-reload.
 #[derive(Debug)]
 pub struct ShaderRegistry {
-    modules: HashMap<String, String>,
-    shaders: HashMap<ShaderId, ShaderEntry>,
+    modules: FxHashMap<String, String>,
+    shaders: FxHashMap<ShaderId, ShaderEntry>,
+    compiled_cache: Mutex<FxHashMap<ShaderCacheKey, Arc<CompiledShader>>>,
+    module_cache: Mutex<FxHashMap<ShaderCacheKey, Arc<wgpu::ShaderModule>>>,
     next_id: u64,
 }
 
@@ -55,8 +60,10 @@ impl Default for ShaderRegistry {
 impl ShaderRegistry {
     pub fn new() -> Self {
         let mut reg = Self {
-            modules: HashMap::new(),
-            shaders: HashMap::new(),
+            modules: FxHashMap::default(),
+            shaders: FxHashMap::default(),
+            compiled_cache: Mutex::new(FxHashMap::default()),
+            module_cache: Mutex::new(FxHashMap::default()),
             next_id: 1,
         };
         register_builtins(&mut reg);
@@ -66,6 +73,7 @@ impl ShaderRegistry {
     /// Registers a reusable WGSL module importable via `// #import "<name>"`.
     pub fn register_module(&mut self, name: impl Into<String>, source: impl Into<String>) {
         self.modules.insert(name.into(), source.into());
+        self.clear_caches();
     }
 
     pub fn register_source(
@@ -117,7 +125,9 @@ impl ShaderRegistry {
         let entry = self.shaders.get_mut(&id).ok_or(ShaderError::NotFound)?;
         entry.source = source.into();
         entry.version = entry.version.next();
-        Ok(entry.version)
+        let version = entry.version;
+        self.evict_shader_cache(id);
+        Ok(version)
     }
 
     /// Checks file-backed shaders for disk modifications and returns IDs that changed.
@@ -135,6 +145,9 @@ impl ShaderRegistry {
                 reloaded.push(id);
             }
         }
+        for &id in &reloaded {
+            self.evict_shader_cache(id);
+        }
         Ok(reloaded)
     }
 
@@ -143,31 +156,99 @@ impl ShaderRegistry {
     }
 
     /// Preprocesses `#import` / `#ifdef` directives, validates with `naga`, and reflects bindings.
-    pub fn compile(&self, id: ShaderId, defines: &[&str]) -> Result<CompiledShader, ShaderError> {
+    /// Results are cached per `(id, version, variant_hash)`.
+    pub fn compile_cached(
+        &self,
+        id: ShaderId,
+        defines: &[&str],
+    ) -> Result<Arc<CompiledShader>, ShaderError> {
         let entry = self.shaders.get(&id).ok_or(ShaderError::NotFound)?;
-        let define_set: HashSet<&str> = defines.iter().copied().collect();
-
-        let mut included = HashSet::new();
-        let mut stack = Vec::new();
-        let mut out = String::with_capacity(entry.source.len());
-        self.expand_source(
-            &entry.name,
-            &entry.source,
-            &define_set,
-            &mut included,
-            &mut stack,
-            &mut out,
-        )?;
-
-        let reflection = validate_and_reflect(&out)?;
         let variant_hash = hash_variant(id, entry.version, defines);
-        Ok(CompiledShader {
+        let cache_key = (id, entry.version, variant_hash);
+
+        {
+            let cache = self
+                .compiled_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = cache.get(&cache_key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let wgsl = self.preprocess_entry(entry, defines)?;
+        let reflection = validate_and_reflect(&wgsl)?;
+        let compiled = Arc::new(CompiledShader {
             id,
             version: entry.version,
-            wgsl: out,
+            wgsl,
             reflection,
             variant_hash,
-        })
+        });
+
+        let mut cache = self
+            .compiled_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(cache_key, Arc::clone(&compiled));
+        Ok(compiled)
+    }
+
+    /// Preprocesses `#import` / `#ifdef` directives, validates with `naga`, and reflects bindings.
+    pub fn compile(&self, id: ShaderId, defines: &[&str]) -> Result<CompiledShader, ShaderError> {
+        self.compile_cached(id, defines)
+            .map(|compiled| (*compiled).clone())
+    }
+
+    /// Returns a cached `wgpu::ShaderModule` for `(id, version, defines)`, skipping duplicate
+    /// CPU-side `naga` reflection when creating the GPU module.
+    pub fn get_or_create_wgpu_module(
+        &self,
+        device: &wgpu::Device,
+        id: ShaderId,
+        defines: &[&str],
+    ) -> Result<Arc<wgpu::ShaderModule>, ShaderError> {
+        let entry = self.shaders.get(&id).ok_or(ShaderError::NotFound)?;
+        let variant_hash = hash_variant(id, entry.version, defines);
+        let cache_key = (id, entry.version, variant_hash);
+
+        {
+            let cache = self
+                .module_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = cache.get(&cache_key) {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let cached_compiled = {
+            let cache = self
+                .compiled_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.get(&cache_key).cloned()
+        };
+        let owned_wgsl;
+        let wgsl_src: &str = match &cached_compiled {
+            Some(compiled) => compiled.wgsl.as_str(),
+            None => {
+                owned_wgsl = self.preprocess_entry(entry, defines)?;
+                owned_wgsl.as_str()
+            }
+        };
+
+        let module = Arc::new(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(entry.name.as_str()),
+            source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
+        }));
+
+        let mut cache = self
+            .module_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(cache_key, Arc::clone(&module));
+        Ok(module)
     }
 
     /// Compiles a shader and creates a `wgpu::ShaderModule` ready for pipeline creation.
@@ -177,22 +258,63 @@ impl ShaderRegistry {
         id: ShaderId,
         defines: &[&str],
     ) -> Result<(wgpu::ShaderModule, CompiledShader), ShaderError> {
-        let compiled = self.compile(id, defines)?;
+        let compiled = self.compile_cached(id, defines)?;
         let label = self.shaders.get(&id).map(|e| e.name.as_str());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label,
             source: wgpu::ShaderSource::Wgsl(compiled.wgsl.as_str().into()),
         });
-        Ok((module, compiled))
+        Ok((module, (*compiled).clone()))
     }
 
-    fn expand_source(
+    fn clear_caches(&mut self) {
+        self.compiled_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.module_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn evict_shader_cache(&mut self, id: ShaderId) {
+        self.compiled_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(cached_id, _, _), _| cached_id != id);
+        self.module_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(cached_id, _, _), _| cached_id != id);
+    }
+
+    fn preprocess_entry(
         &self,
+        entry: &ShaderEntry,
+        defines: &[&str],
+    ) -> Result<String, ShaderError> {
+        let mut included = FxHashSet::default();
+        let mut stack = Vec::new();
+        let mut out = String::with_capacity(entry.source.len());
+        self.expand_source(
+            &entry.name,
+            &entry.source,
+            defines,
+            &mut included,
+            &mut stack,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    fn expand_source<'a>(
+        &'a self,
         source_name: &str,
-        source: &str,
-        defines: &HashSet<&str>,
-        included: &mut HashSet<String>,
-        stack: &mut Vec<String>,
+        source: &'a str,
+        defines: &[&str],
+        included: &mut FxHashSet<&'a str>,
+        stack: &mut Vec<&'a str>,
         out: &mut String,
     ) -> Result<(), ShaderError> {
         // Stack of (parent_active, branch_active, seen_else).
@@ -204,13 +326,13 @@ impl ShaderRegistry {
 
             if let Some(name) = parse_directive_ident(trimmed, "// #ifdef ") {
                 let parent_active = cond_stack.last().is_none_or(|&(_, a, _)| a);
-                let active = parent_active && defines.contains(name);
+                let active = parent_active && defines.contains(&name);
                 cond_stack.push((parent_active, active, false));
                 continue;
             }
             if let Some(name) = parse_directive_ident(trimmed, "// #ifndef ") {
                 let parent_active = cond_stack.last().is_none_or(|&(_, a, _)| a);
-                let active = parent_active && !defines.contains(name);
+                let active = parent_active && !defines.contains(&name);
                 cond_stack.push((parent_active, active, false));
                 continue;
             }
@@ -247,13 +369,13 @@ impl ShaderRegistry {
             }
 
             if let Some(import_name) = parse_import(trimmed) {
-                if stack.iter().any(|s| s == import_name) {
+                if stack.contains(&import_name) {
                     return Err(ShaderError::IncludeCycle {
                         name: import_name.to_owned(),
                     });
                 }
                 // Automatic pragma-once deduplication prevents duplicate WGSL declarations.
-                if !included.insert(import_name.to_owned()) {
+                if !included.insert(import_name) {
                     continue;
                 }
                 let module_src =
@@ -262,7 +384,7 @@ impl ShaderRegistry {
                         .ok_or_else(|| ShaderError::MissingImport {
                             name: import_name.to_owned(),
                         })?;
-                stack.push(import_name.to_owned());
+                stack.push(import_name);
                 self.expand_source(import_name, module_src, defines, included, stack, out)?;
                 stack.pop();
                 continue;
@@ -294,14 +416,20 @@ fn parse_import(line: &str) -> Option<&str> {
 }
 
 fn hash_variant(id: ShaderId, version: Version, defines: &[&str]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     id.hash(&mut hasher);
     version.hash(&mut hasher);
-    let mut sorted: Vec<&str> = defines.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    for d in sorted {
-        d.hash(&mut hasher);
+    match defines {
+        [] => {}
+        [single] => single.hash(&mut hasher),
+        _ => {
+            let mut sorted: Vec<&str> = defines.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            for d in sorted {
+                d.hash(&mut hasher);
+            }
+        }
     }
     hasher.finish()
 }
@@ -357,5 +485,27 @@ fn fs_main() -> @location(0) vec4<f32> {
             reg.compile(id, &[]),
             Err(ShaderError::IncludeCycle { .. })
         ));
+    }
+
+    #[test]
+    fn compile_cached_reuses_arc_and_invalidates_on_update() {
+        let mut reg = ShaderRegistry::new();
+        let id = reg.register_source(
+            "cached_shader",
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        );
+
+        let first = reg.compile_cached(id, &[]).unwrap();
+        let second = reg.compile_cached(id, &[]).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        reg.update_source(
+            id,
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }",
+        )
+        .unwrap();
+        let third = reg.compile_cached(id, &[]).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third.wgsl.contains("0.5"));
     }
 }

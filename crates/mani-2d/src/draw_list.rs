@@ -105,6 +105,12 @@ impl ClipRect {
     }
 
     #[inline]
+    pub fn intersects_aabb(self, pos: Vec2, size: Vec2) -> bool {
+        let max = pos + size;
+        max.x > self.min.x && pos.x < self.max.x && max.y > self.min.y && pos.y < self.max.y
+    }
+
+    #[inline]
     pub const fn to_array(self) -> [f32; 4] {
         [self.min.x, self.min.y, self.max.x, self.max.y]
     }
@@ -164,6 +170,33 @@ fn intersect_clip_radii(
     ]
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "radius is checked finite and clamped to [0, u16::MAX]"
+)]
+#[inline]
+fn pack_radius_u16(radius: f32) -> u16 {
+    if !radius.is_finite() || radius <= 0.0 {
+        return 0;
+    }
+    let scaled = (radius * 16.0).round();
+    if scaled >= f32::from(u16::MAX) {
+        u16::MAX
+    } else {
+        scaled as u16
+    }
+}
+
+#[inline]
+fn pack_radii(radii: [f32; 4]) -> [u32; 2] {
+    let r0 = u32::from(pack_radius_u16(radii[0]));
+    let r1 = u32::from(pack_radius_u16(radii[1]));
+    let r2 = u32::from(pack_radius_u16(radii[2]));
+    let r3 = u32::from(pack_radius_u16(radii[3]));
+    [r0 | (r1 << 16), r2 | (r3 << 16)]
+}
+
 /// Explicit primitive kind tag stored as `u32` in [`UiQuad`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -186,7 +219,8 @@ pub mod quad_flags {
 
 /// GPU-ready instanced UI quad uploaded via storage buffer.
 ///
-/// All enum kinds and flags are stored in explicit `u32` fields, never packed into `f32`.
+/// Mutually exclusive fields (`color_secondary`, `param0`, `param1`) are aliased by `kind`,
+/// and corner/clip radii are packed as 1/16 px unsigned 16-bit fixed-point values.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct UiQuad {
@@ -195,20 +229,17 @@ pub struct UiQuad {
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
     pub color: LinearColor,
-    pub color_end: LinearColor,
-    pub border_color: LinearColor,
-    pub corner_radii: [f32; 4],
+    pub color_secondary: LinearColor,
     pub clip_rect: [f32; 4],
-    pub clip_radii: [f32; 4],
-    pub border_width: f32,
-    pub shadow_blur: f32,
-    pub gradient_angle: f32,
+    pub corner_radii_packed: [u32; 2],
+    pub clip_radii_packed: [u32; 2],
+    pub param0: f32,
+    pub param1: f32,
     pub kind: u32,
     pub flags: u32,
-    pub _pad: [u32; 3],
 }
 
-const _: () = assert!(size_of::<UiQuad>() == 160);
+const _: () = assert!(size_of::<UiQuad>() == 112);
 
 /// Parameters for a rounded rectangle with optional border and drop shadow.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -407,31 +438,36 @@ impl UiDrawList {
         if clip.is_empty() || desc.size.x <= 0.0 || desc.size.y <= 0.0 {
             return;
         }
+        let clip_arr = clip.to_array();
+        let clip_radii_packed = pack_radii(clip.radii);
 
         if desc.shadow_color.a > 0.0 && (desc.shadow_blur > 0.0 || desc.shadow_spread != 0.0) {
             let expand = desc.shadow_blur.max(0.0) * 2.0 + desc.shadow_spread;
             let shadow_pos = desc.pos + desc.shadow_offset - Vec2::splat(expand);
             let shadow_size = (desc.size + Vec2::splat(expand * 2.0)).max(Vec2::ZERO);
-            let shadow_radii = desc.corner_radii.map(|r| (r + desc.shadow_spread).max(0.0));
-            let shadow_quad = UiQuad {
-                pos: shadow_pos.to_array(),
-                size: shadow_size.to_array(),
-                uv_min: [0.0, 0.0],
-                uv_max: [1.0, 1.0],
-                color: desc.shadow_color,
-                color_end: LinearColor::TRANSPARENT,
-                border_color: LinearColor::TRANSPARENT,
-                corner_radii: shadow_radii,
-                clip_rect: clip.to_array(),
-                clip_radii: clip.radii,
-                border_width: 0.0,
-                shadow_blur: desc.shadow_blur.max(1.0),
-                gradient_angle: 0.0,
-                kind: UiQuadKind::Shadow as u32,
-                flags: quad_flags::NONE,
-                _pad: [0; 3],
-            };
-            self.push_atlas_command_quad(shadow_quad);
+            if clip.intersects_aabb(shadow_pos, shadow_size) {
+                let shadow_radii = desc.corner_radii.map(|r| (r + desc.shadow_spread).max(0.0));
+                let shadow_quad = UiQuad {
+                    pos: shadow_pos.to_array(),
+                    size: shadow_size.to_array(),
+                    uv_min: [0.0, 0.0],
+                    uv_max: [1.0, 1.0],
+                    color: desc.shadow_color,
+                    color_secondary: LinearColor::TRANSPARENT,
+                    clip_rect: clip_arr,
+                    corner_radii_packed: pack_radii(shadow_radii),
+                    clip_radii_packed,
+                    param0: desc.shadow_blur.max(1.0),
+                    param1: 0.0,
+                    kind: UiQuadKind::Shadow as u32,
+                    flags: quad_flags::NONE,
+                };
+                self.push_atlas_command_quad(shadow_quad);
+            }
+        }
+
+        if !clip.intersects_aabb(desc.pos, desc.size) {
+            return;
         }
 
         let has_border = desc.border_width > 0.0 && desc.border_color.a > 0.0;
@@ -446,17 +482,14 @@ impl UiDrawList {
             uv_min: [0.0, 0.0],
             uv_max: [1.0, 1.0],
             color: desc.color,
-            color_end: LinearColor::TRANSPARENT,
-            border_color: desc.border_color,
-            corner_radii: desc.corner_radii,
-            clip_rect: clip.to_array(),
-            clip_radii: clip.radii,
-            border_width: desc.border_width.max(0.0),
-            shadow_blur: 0.0,
-            gradient_angle: 0.0,
+            color_secondary: desc.border_color,
+            clip_rect: clip_arr,
+            corner_radii_packed: pack_radii(desc.corner_radii),
+            clip_radii_packed,
+            param0: desc.border_width.max(0.0),
+            param1: 0.0,
             kind: UiQuadKind::SolidRect as u32,
             flags,
-            _pad: [0; 3],
         };
         self.push_atlas_command_quad(quad);
     }
@@ -514,26 +547,28 @@ impl UiDrawList {
         flags: u32,
     ) {
         let clip = self.current_clip();
-        if clip.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+        if clip.is_empty() || size.x <= 0.0 || size.y <= 0.0 || !clip.intersects_aabb(pos, size) {
             return;
         }
+        let (sin_a, cos_a) = if (flags & quad_flags::RADIAL_GRADIENT) != 0 || angle_rad == 0.0 {
+            (0.0, 1.0)
+        } else {
+            angle_rad.sin_cos()
+        };
         let quad = UiQuad {
             pos: pos.to_array(),
             size: size.to_array(),
             uv_min: [0.0, 0.0],
             uv_max: [1.0, 1.0],
             color: start_color,
-            color_end: end_color,
-            border_color: LinearColor::TRANSPARENT,
-            corner_radii,
+            color_secondary: end_color,
             clip_rect: clip.to_array(),
-            clip_radii: clip.radii,
-            border_width: 0.0,
-            shadow_blur: 0.0,
-            gradient_angle: angle_rad,
+            corner_radii_packed: pack_radii(corner_radii),
+            clip_radii_packed: pack_radii(clip.radii),
+            param0: cos_a,
+            param1: sin_a,
             kind: UiQuadKind::GradientRect as u32,
             flags,
-            _pad: [0; 3],
         };
         self.push_atlas_command_quad(quad);
     }
@@ -551,7 +586,7 @@ impl UiDrawList {
         corner_radii: [f32; 4],
     ) {
         let clip = self.current_clip();
-        if clip.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+        if clip.is_empty() || size.x <= 0.0 || size.y <= 0.0 || !clip.intersects_aabb(pos, size) {
             return;
         }
         let quad = UiQuad {
@@ -560,17 +595,14 @@ impl UiDrawList {
             uv_min: uv_min.to_array(),
             uv_max: uv_max.to_array(),
             color: tint,
-            color_end: LinearColor::TRANSPARENT,
-            border_color: LinearColor::TRANSPARENT,
-            corner_radii,
+            color_secondary: LinearColor::TRANSPARENT,
             clip_rect: clip.to_array(),
-            clip_radii: clip.radii,
-            border_width: 0.0,
-            shadow_blur: 0.0,
-            gradient_angle: 0.0,
+            corner_radii_packed: pack_radii(corner_radii),
+            clip_radii_packed: pack_radii(clip.radii),
+            param0: 0.0,
+            param1: 0.0,
             kind: UiQuadKind::Textured as u32,
             flags: quad_flags::NONE,
-            _pad: [0; 3],
         };
         self.push_textured_command_quad(texture_id, quad);
     }
@@ -586,7 +618,12 @@ impl UiDrawList {
         is_alpha_mask: bool,
     ) {
         let clip = self.current_clip();
-        if clip.is_empty() || rect.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+        if clip.is_empty()
+            || rect.is_empty()
+            || size.x <= 0.0
+            || size.y <= 0.0
+            || !clip.intersects_aabb(pos, size)
+        {
             return;
         }
         let uv_min = rect.uv_min(atlas_size.0, atlas_size.1);
@@ -602,17 +639,14 @@ impl UiDrawList {
             uv_min: uv_min.to_array(),
             uv_max: uv_max.to_array(),
             color: tint,
-            color_end: LinearColor::TRANSPARENT,
-            border_color: LinearColor::TRANSPARENT,
-            corner_radii: [0.0; 4],
+            color_secondary: LinearColor::TRANSPARENT,
             clip_rect: clip.to_array(),
-            clip_radii: clip.radii,
-            border_width: 0.0,
-            shadow_blur: 0.0,
-            gradient_angle: 0.0,
+            corner_radii_packed: [0, 0],
+            clip_radii_packed: pack_radii(clip.radii),
+            param0: 0.0,
+            param1: 0.0,
             kind,
             flags: quad_flags::NONE,
-            _pad: [0; 3],
         };
         self.push_atlas_command_quad(quad);
     }
@@ -627,7 +661,12 @@ impl UiDrawList {
         alpha: f32,
     ) {
         let clip = self.current_clip();
-        if clip.is_empty() || rect.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+        if clip.is_empty()
+            || rect.is_empty()
+            || size.x <= 0.0
+            || size.y <= 0.0
+            || !clip.intersects_aabb(pos, size)
+        {
             return;
         }
         let uv_min = rect.uv_min(color_atlas_size.0, color_atlas_size.1);
@@ -638,17 +677,14 @@ impl UiDrawList {
             uv_min: uv_min.to_array(),
             uv_max: uv_max.to_array(),
             color: LinearColor::WHITE.with_alpha(alpha.clamp(0.0, 1.0)),
-            color_end: LinearColor::TRANSPARENT,
-            border_color: LinearColor::TRANSPARENT,
-            corner_radii: [0.0; 4],
+            color_secondary: LinearColor::TRANSPARENT,
             clip_rect: clip.to_array(),
-            clip_radii: clip.radii,
-            border_width: 0.0,
-            shadow_blur: 0.0,
-            gradient_angle: 0.0,
+            corner_radii_packed: [0, 0],
+            clip_radii_packed: pack_radii(clip.radii),
+            param0: 0.0,
+            param1: 0.0,
             kind: UiQuadKind::ColorGlyph as u32,
             flags: quad_flags::NONE,
-            _pad: [0; 3],
         };
         self.push_atlas_command_quad(quad);
     }
@@ -677,27 +713,103 @@ impl UiDrawList {
         if clip.is_empty() || shaped.glyphs.is_empty() {
             return;
         }
+
         // Snap run origin to integer pixels so glyphs align with the rasterized grid.
         let snapped_origin = origin.round();
+        // Pad run bounds to account for italic overhang and ascender/descender bearing.
+        let pad = shaped.metrics.height.max(32.0);
+        let run_min = snapped_origin - Vec2::splat(pad);
+        let run_size = Vec2::new(
+            shaped.metrics.width + pad * 2.0,
+            shaped.metrics.height + pad * 2.0,
+        );
+        if !clip.intersects_aabb(run_min, run_size) {
+            return;
+        }
+
+        let Ok(start_index) = u32::try_from(self.quads.len()) else {
+            return;
+        };
+
+        let inv_mask_w = if mask_atlas_size.0 > 0 {
+            1.0 / mask_atlas_size.0 as f32
+        } else {
+            0.0
+        };
+        let inv_mask_h = if mask_atlas_size.1 > 0 {
+            1.0 / mask_atlas_size.1 as f32
+        } else {
+            0.0
+        };
+        let inv_color_w = if color_atlas_size.0 > 0 {
+            1.0 / color_atlas_size.0 as f32
+        } else {
+            0.0
+        };
+        let inv_color_h = if color_atlas_size.1 > 0 {
+            1.0 / color_atlas_size.1 as f32
+        } else {
+            0.0
+        };
+        let clip_arr = clip.to_array();
+        let clip_radii_packed = pack_radii(clip.radii);
+        let color_glyph_tint = LinearColor::WHITE.with_alpha(color.a.clamp(0.0, 1.0));
+
+        self.quads.reserve(shaped.glyphs.len());
         for glyph in &shaped.glyphs {
-            if glyph.is_color {
-                self.push_color_glyph_quad(
-                    glyph.rect,
-                    color_atlas_size,
-                    snapped_origin + glyph.offset,
-                    glyph.size,
-                    color.a,
-                );
-            } else {
-                self.push_atlas_quad(
-                    glyph.rect,
-                    mask_atlas_size,
-                    snapped_origin + glyph.offset,
-                    glyph.size,
-                    color,
-                    true,
-                );
+            if glyph.rect.is_empty() || glyph.size.x <= 0.0 || glyph.size.y <= 0.0 {
+                continue;
             }
+            let pos = snapped_origin + glyph.offset;
+            if !clip.intersects_aabb(pos, glyph.size) {
+                continue;
+            }
+            let (inv_w, inv_h, quad_color, kind) = if glyph.is_color {
+                (
+                    inv_color_w,
+                    inv_color_h,
+                    color_glyph_tint,
+                    UiQuadKind::ColorGlyph as u32,
+                )
+            } else {
+                (inv_mask_w, inv_mask_h, color, UiQuadKind::TextMask as u32)
+            };
+            let rx = glyph.rect.x as f32;
+            let ry = glyph.rect.y as f32;
+            let rx_max = glyph.rect.x.saturating_add(glyph.rect.width) as f32;
+            let ry_max = glyph.rect.y.saturating_add(glyph.rect.height) as f32;
+            self.quads.push(UiQuad {
+                pos: pos.to_array(),
+                size: glyph.size.to_array(),
+                uv_min: [rx * inv_w, ry * inv_h],
+                uv_max: [rx_max * inv_w, ry_max * inv_h],
+                color: quad_color,
+                color_secondary: LinearColor::TRANSPARENT,
+                clip_rect: clip_arr,
+                corner_radii_packed: [0, 0],
+                clip_radii_packed,
+                param0: 0.0,
+                param1: 0.0,
+                kind,
+                flags: quad_flags::NONE,
+            });
+        }
+
+        let Ok(end_index) = u32::try_from(self.quads.len()) else {
+            return;
+        };
+        if end_index > start_index {
+            match self.commands.last_mut() {
+                Some(UiDrawCommand::AtlasQuads { range }) if range.end == start_index => {
+                    range.end = end_index;
+                }
+                _ => {
+                    self.commands.push(UiDrawCommand::AtlasQuads {
+                        range: start_index..end_index,
+                    });
+                }
+            }
+            self.tracker.mark_dirty();
         }
     }
 
@@ -710,7 +822,7 @@ impl UiDrawList {
         uniform_bytes: &[u8],
     ) {
         let clip = self.current_clip();
-        if clip.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+        if clip.is_empty() || size.x <= 0.0 || size.y <= 0.0 || !clip.intersects_aabb(pos, size) {
             return;
         }
         let uniform_offset = self.custom_uniforms.len();
@@ -825,6 +937,27 @@ mod tests {
             assert!(list.pop_clip().is_ok());
         }
         assert!(matches!(list.pop_clip(), Err(Error2D::InvalidClipPop)));
+    }
+
+    #[test]
+    fn cpu_clip_culling_drops_quads_outside_clip_rect() {
+        let mut list = UiDrawList::new();
+        list.push_clip(ClipRect::from_pos_size(
+            Vec2::new(100.0, 100.0),
+            Vec2::splat(50.0),
+        ));
+        list.push_rect(Vec2::ZERO, Vec2::splat(50.0), LinearColor::WHITE);
+        list.push_rect(
+            Vec2::new(200.0, 200.0),
+            Vec2::splat(50.0),
+            LinearColor::WHITE,
+        );
+        assert_eq!(list.quads().len(), 0);
+
+        // Partially overlapping rect is kept.
+        list.push_rect(Vec2::new(90.0, 90.0), Vec2::splat(20.0), LinearColor::WHITE);
+        assert_eq!(list.quads().len(), 1);
+        let _ = list.pop_clip();
     }
 
     #[test]

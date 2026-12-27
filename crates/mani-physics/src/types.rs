@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use mani_core::{Handle, Transform};
 
 /// Internal storage entry for a physics body.
@@ -6,6 +6,7 @@ use mani_core::{Handle, Transform};
 pub struct BodyEntry {
     pub(crate) rb_handle: rapier3d::dynamics::RigidBodyHandle,
     pub(crate) collider_handle: rapier3d::geometry::ColliderHandle,
+    pub(crate) shape: ColliderShape,
     pub(crate) scale: Vec3,
     pub(crate) user_data: u64,
 }
@@ -49,6 +50,8 @@ pub enum ColliderShape {
     Cylinder { half_height: f32, radius: f32 },
     /// Cone aligned along the local Y axis.
     Cone { half_height: f32, radius: f32 },
+    /// Infinite plane with outward normal along local +Y.
+    HalfSpaceY,
 }
 
 /// Bitmask pair controlling which colliders can interact or match queries.
@@ -95,7 +98,7 @@ pub struct BodyDesc {
     pub body_type: BodyType,
     pub shape: ColliderShape,
     pub transform: Transform,
-    /// Explicit additional mass in kilograms; when `None`, density determines mass.
+    /// Explicit body mass in kilograms; when `None`, collider density determines mass.
     pub mass: Option<f32>,
     pub density: f32,
     pub restitution: f32,
@@ -110,6 +113,7 @@ pub struct BodyDesc {
     pub user_data: u64,
     pub lock_rotations: bool,
     pub lock_translations: bool,
+    pub can_sleep: bool,
 }
 
 impl Default for BodyDesc {
@@ -134,6 +138,7 @@ impl Default for BodyDesc {
             user_data: 0,
             lock_rotations: false,
             lock_translations: false,
+            can_sleep: true,
         }
     }
 }
@@ -302,6 +307,16 @@ pub struct JointLimits {
     pub max: f32,
 }
 
+/// Integration model for a joint spring-damper motor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum JointMotorModel {
+    /// Stiffness and damping act directly as acceleration gains (mass-independent).
+    #[default]
+    AccelerationBased,
+    /// Stiffness and damping act as physical force/torque gains (N/m or N*m/rad).
+    ForceBased,
+}
+
 /// Spring-damper motor settings for a joint axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JointMotor {
@@ -310,6 +325,7 @@ pub struct JointMotor {
     pub stiffness: f32,
     pub damping: f32,
     pub max_force: Option<f32>,
+    pub model: JointMotorModel,
 }
 
 /// Descriptor for a fixed joint locking all relative motion.
@@ -378,6 +394,8 @@ pub struct GenericJointDesc {
     pub locked_axes: JointAxisMask,
     pub local_anchor_a: Vec3,
     pub local_anchor_b: Vec3,
+    pub local_basis_a: Quat,
+    pub local_basis_b: Quat,
     pub limits: [Option<JointLimits>; 6],
     pub motors: [Option<JointMotor>; 6],
     pub contacts_enabled: bool,
@@ -389,6 +407,8 @@ impl Default for GenericJointDesc {
             locked_axes: JointAxisMask::NONE,
             local_anchor_a: Vec3::ZERO,
             local_anchor_b: Vec3::ZERO,
+            local_basis_a: Quat::IDENTITY,
+            local_basis_b: Quat::IDENTITY,
             limits: [None; 6],
             motors: [None; 6],
             contacts_enabled: true,

@@ -78,7 +78,13 @@ impl RenderTarget {
             return false;
         }
         self.desc.msaa = msaa;
-        self.rebuild(ctx);
+        let (msaa_tex, msaa_view, depth_tex, depth_view) =
+            allocate_msaa_and_depth(ctx.device(), self.desc);
+        self.msaa_tex = msaa_tex;
+        self.msaa_view = msaa_view;
+        self.depth_tex = depth_tex;
+        self.depth_view = depth_view;
+        self.version = self.version.next();
         true
     }
 
@@ -164,6 +170,28 @@ fn allocate_attachments(
     });
     let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+    let (msaa_tex, msaa_view, depth_tex, depth_view) = allocate_msaa_and_depth(device, desc);
+
+    (
+        color_tex, color_view, msaa_tex, msaa_view, depth_tex, depth_view,
+    )
+}
+
+fn allocate_msaa_and_depth(
+    device: &wgpu::Device,
+    desc: RenderTargetDesc,
+) -> (
+    Option<wgpu::Texture>,
+    Option<wgpu::TextureView>,
+    Option<wgpu::Texture>,
+    Option<wgpu::TextureView>,
+) {
+    let size = wgpu::Extent3d {
+        width: desc.width.get(),
+        height: desc.height.get(),
+        depth_or_array_layers: 1,
+    };
+
     let (msaa_tex, msaa_view) = if desc.msaa.count() > 1 {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("mani_rt_msaa"),
@@ -198,7 +226,5 @@ fn allocate_attachments(
         (None, None)
     };
 
-    (
-        color_tex, color_view, msaa_tex, msaa_view, depth_tex, depth_view,
-    )
+    (msaa_tex, msaa_view, depth_tex, depth_view)
 }

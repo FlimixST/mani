@@ -8,7 +8,7 @@ use crate::uniforms::{ClusterCullUniforms, GpuLight};
 /// Cluster grid X dimension shared with WGSL via `mani::cluster_config`.
 pub const CLUSTER_X: u32 = 16;
 /// Cluster grid Y dimension shared with WGSL via `mani::cluster_config`.
-pub const CLUSTER_Y: u32 = 9;
+pub const CLUSTER_Y: u32 = 8;
 /// Cluster grid Z (depth slice) dimension shared with WGSL via `mani::cluster_config`.
 pub const CLUSTER_Z: u32 = 24;
 /// Total number of frustum clusters.

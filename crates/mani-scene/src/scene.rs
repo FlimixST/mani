@@ -20,6 +20,7 @@ pub struct EntityNode {
     parent: Option<EntityId>,
     children: Vec<EntityId>,
     dirty: bool,
+    in_dirty_roots: bool,
 }
 
 impl EntityNode {
@@ -33,6 +34,7 @@ impl EntityNode {
             parent: None,
             children: Vec::new(),
             dirty: true,
+            in_dirty_roots: true,
         }
     }
 
@@ -96,6 +98,7 @@ pub struct Scene {
     nodes: Pool<EntityNode>,
     components: ComponentStore,
     dirty: DirtyTracker,
+    dirty_roots: Vec<EntityId>,
     traversal_stack: Vec<TraversalEntry>,
     scratch_stack: Vec<EntityId>,
 }
@@ -112,6 +115,7 @@ impl Scene {
             nodes: Pool::new(),
             components: ComponentStore::new(),
             dirty: DirtyTracker::new_clean(),
+            dirty_roots: Vec::new(),
             traversal_stack: Vec::new(),
             scratch_stack: Vec::new(),
         }
@@ -122,6 +126,7 @@ impl Scene {
             nodes: Pool::with_capacity(capacity),
             components: ComponentStore::new(),
             dirty: DirtyTracker::new_clean(),
+            dirty_roots: Vec::with_capacity(capacity),
             traversal_stack: Vec::with_capacity(capacity),
             scratch_stack: Vec::with_capacity(capacity),
         }
@@ -168,6 +173,7 @@ impl Scene {
 
     pub fn spawn(&mut self, transform: Transform) -> Result<EntityId, SceneError> {
         let id = self.nodes.insert(EntityNode::new(None, transform))?;
+        self.dirty_roots.push(id);
         self.dirty.mark_dirty();
         Ok(id)
     }
@@ -180,6 +186,7 @@ impl Scene {
         let id = self
             .nodes
             .insert(EntityNode::new(Some(name.into()), transform))?;
+        self.dirty_roots.push(id);
         self.dirty.mark_dirty();
         Ok(id)
     }
@@ -344,22 +351,45 @@ impl Scene {
 
     /// Recomputes world matrices and effective visibility for all dirty subtrees.
     ///
-    /// Returns immediately when clean and reuses internal scratch buffers to avoid allocations.
+    /// Returns immediately when clean and skips clean subtrees by seeding traversal
+    /// only from tracked dirty roots.
     pub fn update_transforms(&mut self) {
         if !self.dirty.is_dirty() {
             return;
         }
 
         self.traversal_stack.clear();
-        for (id, node) in self.nodes.iter() {
-            if node.parent.is_none() {
-                self.traversal_stack.push(TraversalEntry {
-                    entity: id,
-                    parent_world: Mat4::IDENTITY,
-                    parent_visible: true,
-                    parent_dirty: false,
-                });
+        for id in self.dirty_roots.drain(..) {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            node.in_dirty_roots = false;
+            if !node.dirty {
+                continue;
             }
+            let parent = node.parent;
+
+            let (parent_world, parent_visible) = match parent {
+                Some(parent_id) => match self.nodes.get(parent_id) {
+                    Some(parent_node) => {
+                        // A dirty parent (or its ancestor) is also in dirty_roots and will
+                        // propagate updates down to this subtree in top-down order.
+                        if parent_node.dirty {
+                            continue;
+                        }
+                        (parent_node.world_matrix, parent_node.world_visible)
+                    }
+                    None => (Mat4::IDENTITY, true),
+                },
+                None => (Mat4::IDENTITY, true),
+            };
+
+            self.traversal_stack.push(TraversalEntry {
+                entity: id,
+                parent_world,
+                parent_visible,
+                parent_dirty: true,
+            });
         }
 
         let max_steps = self.nodes.len();
@@ -444,6 +474,7 @@ impl Scene {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.components.clear();
+        self.dirty_roots.clear();
         self.traversal_stack.clear();
         self.scratch_stack.clear();
         self.dirty.mark_dirty();
@@ -467,6 +498,17 @@ impl Scene {
     }
 
     fn mark_subtree_dirty(&mut self, root: EntityId) {
+        if let Some(root_node) = self.nodes.get_mut(root) {
+            if !root_node.in_dirty_roots {
+                root_node.in_dirty_roots = true;
+                self.dirty_roots.push(root);
+            }
+            if root_node.dirty {
+                self.dirty.mark_dirty();
+                return;
+            }
+        }
+
         let max_steps = self.nodes.len();
         let mut steps = 0;
         self.scratch_stack.clear();
@@ -477,6 +519,9 @@ impl Scene {
             assert!(steps <= max_steps);
 
             if let Some(node) = self.nodes.get_mut(id) {
+                if node.dirty {
+                    continue;
+                }
                 node.dirty = true;
                 self.scratch_stack.extend_from_slice(&node.children);
             }
@@ -588,5 +633,40 @@ mod tests {
             scene.insert_component(leaf, Health(1)),
             Err(SceneError::EntityNotFound(_))
         ));
+    }
+
+    #[test]
+    fn dirty_roots_update_only_mutated_subtree_and_preserve_parent_order() {
+        let mut scene = Scene::new();
+        let root_a = scene
+            .spawn(Transform::from_position(Vec3::new(1.0, 0.0, 0.0)))
+            .unwrap();
+        let child_a = scene
+            .spawn_child(root_a, Transform::from_position(Vec3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        let root_b = scene
+            .spawn(Transform::from_position(Vec3::new(10.0, 0.0, 0.0)))
+            .unwrap();
+        scene.update_transforms();
+
+        // Dirty child first, then dirty its parent so both enter dirty_roots.
+        scene
+            .set_position(child_a, Vec3::new(0.0, 5.0, 0.0))
+            .unwrap();
+        scene
+            .set_position(root_a, Vec3::new(4.0, 0.0, 0.0))
+            .unwrap();
+        assert!(!scene.node(root_b).unwrap().is_dirty());
+
+        scene.update_transforms();
+        assert!(!scene.is_dirty());
+        assert!(
+            (scene.node(child_a).unwrap().world_position() - Vec3::new(4.0, 5.0, 0.0)).length()
+                < 1e-5
+        );
+        assert!(
+            (scene.node(root_b).unwrap().world_position() - Vec3::new(10.0, 0.0, 0.0)).length()
+                < 1e-5
+        );
     }
 }

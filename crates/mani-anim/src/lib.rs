@@ -6,8 +6,8 @@ pub mod player;
 pub mod skeleton;
 
 pub use clip::{
-    AnimationClip, BoneTrack, Interpolation, KeyframeTrack, MorphTrack, sample_f32, sample_quat,
-    sample_vec3,
+    AnimationClip, BoneTrack, CubicBezier2D, Interpolation, KeyframeTrack, MorphTrack, sample_f32,
+    sample_quat, sample_vec3,
 };
 pub use error::AnimError;
 pub use gltf_loader::{

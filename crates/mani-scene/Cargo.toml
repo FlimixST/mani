@@ -13,4 +13,5 @@ workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 mani-core.workspace = true
+rustc-hash.workspace = true
 thiserror.workspace = true

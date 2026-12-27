@@ -1,6 +1,7 @@
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 use crate::target::MsaaSamples;
 
@@ -46,8 +47,8 @@ pub struct RenderPipelineKey {
 /// Generic cache for `wgpu::RenderPipeline` and `wgpu::ComputePipeline` keyed by domain keys.
 #[derive(Debug)]
 pub struct PipelineCache<K: Eq + Hash> {
-    render: HashMap<K, Arc<wgpu::RenderPipeline>>,
-    compute: HashMap<u64, Arc<wgpu::ComputePipeline>>,
+    render: FxHashMap<K, Arc<wgpu::RenderPipeline>>,
+    compute: FxHashMap<u64, Arc<wgpu::ComputePipeline>>,
 }
 
 impl<K: Eq + Hash> Default for PipelineCache<K> {
@@ -59,8 +60,8 @@ impl<K: Eq + Hash> Default for PipelineCache<K> {
 impl<K: Eq + Hash> PipelineCache<K> {
     pub fn new() -> Self {
         Self {
-            render: HashMap::new(),
-            compute: HashMap::new(),
+            render: FxHashMap::default(),
+            compute: FxHashMap::default(),
         }
     }
 

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::vec::Drain;
 
 use glam::{Quat, Vec3};
@@ -7,11 +8,12 @@ use rapier3d::crossbeam::channel::{self, Receiver};
 use rapier3d::dynamics::{
     CCDSolver, FixedJointBuilder, GenericJoint, GenericJointBuilder, ImpulseJointSet,
     IntegrationParameters, IslandManager, JointAxesMask, JointAxis as RapierJointAxis,
-    MultibodyJointSet, RevoluteJointBuilder, RigidBodyBuilder, RigidBodySet, SphericalJointBuilder,
+    MotorModel as RapierMotorModel, MultibodyJointSet, RevoluteJointBuilder, RigidBodyBuilder,
+    RigidBodySet, SphericalJointBuilder,
 };
 use rapier3d::geometry::{
     ColliderBuilder, ColliderSet, CollisionEvent as RapierCollisionEvent, CollisionEventFlags,
-    ContactForceEvent, DefaultBroadPhase, Group, InteractionGroups, NarrowPhase, Ray, SharedShape,
+    DefaultBroadPhase, Group, InteractionGroups, NarrowPhase, Ray, SharedShape,
 };
 use rapier3d::na::{Isometry3, Point3, Quaternion, Translation3, Unit, UnitQuaternion, Vector3};
 use rapier3d::parry::query::ShapeCastOptions;
@@ -24,8 +26,8 @@ use crate::error::PhysicsError;
 use crate::types::{
     BodyDesc, BodyEntry, BodyHandle, BodyType, ColliderShape, CollisionEvent, CollisionEventKind,
     CollisionGroups, FixedJointDesc, GenericJointDesc, JointAxis, JointAxisMask, JointEntry,
-    JointHandle, JointMotor, QueryFilter, RaycastHit, RevoluteJointDesc, ShapecastHit,
-    SphericalJointDesc,
+    JointHandle, JointLimits, JointMotor, JointMotorModel, QueryFilter, RaycastHit,
+    RevoluteJointDesc, ShapecastHit, SphericalJointDesc,
 };
 
 const DEFAULT_GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
@@ -54,7 +56,6 @@ pub struct PhysicsWorld {
     query_pipeline: QueryPipeline,
     event_collector: ChannelEventCollector,
     collision_rx: Receiver<RapierCollisionEvent>,
-    _contact_force_rx: Receiver<ContactForceEvent>,
 
     bodies: Pool<BodyEntry>,
     joints: Pool<JointEntry>,
@@ -85,7 +86,8 @@ impl PhysicsWorld {
     #[must_use]
     pub fn new() -> Self {
         let (collision_tx, collision_rx) = channel::unbounded();
-        let (contact_force_tx, contact_force_rx) = channel::unbounded();
+        // Drop the contact-force receiver immediately so Rapier never queues unused events.
+        let (contact_force_tx, _) = channel::bounded(0);
         let event_collector = ChannelEventCollector::new(collision_tx, contact_force_tx);
         let integration_parameters = IntegrationParameters {
             dt: DEFAULT_FIXED_TIMESTEP,
@@ -111,7 +113,6 @@ impl PhysicsWorld {
             query_pipeline: QueryPipeline::new(),
             event_collector,
             collision_rx,
-            _contact_force_rx: contact_force_rx,
             bodies: Pool::new(),
             joints: Pool::new(),
             collision_events: Vec::new(),
@@ -124,9 +125,12 @@ impl PhysicsWorld {
         self.gravity
     }
 
+    /// Sets world gravity; non-finite vectors are ignored.
     #[inline]
     pub fn set_gravity(&mut self, gravity: Vec3) {
-        self.gravity = gravity;
+        if gravity.is_finite() {
+            self.gravity = gravity;
+        }
     }
 
     #[inline]
@@ -157,6 +161,39 @@ impl PhysicsWorld {
     #[inline]
     pub fn set_max_substeps(&mut self, max_substeps: u32) {
         self.max_substeps = max_substeps.max(1);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn solver_iterations(&self) -> usize {
+        self.integration_parameters.num_solver_iterations.get()
+    }
+
+    #[inline]
+    pub fn set_solver_iterations(&mut self, iterations: usize) {
+        if let Some(nz) = NonZeroUsize::new(iterations.max(1)) {
+            self.integration_parameters.num_solver_iterations = nz;
+        }
+    }
+
+    /// Configures internal PGS and stabilization sub-iterations for stiff multi-link joint chains.
+    #[inline]
+    pub fn set_internal_iterations(
+        &mut self,
+        pgs_iterations: usize,
+        stabilization_iterations: usize,
+    ) {
+        self.integration_parameters.num_internal_pgs_iterations = pgs_iterations.max(1);
+        self.integration_parameters
+            .num_internal_stabilization_iterations = stabilization_iterations.max(1);
+    }
+
+    /// Sets the characteristic length scale in meters used by Rapier's tolerances and stabilization.
+    #[inline]
+    pub fn set_length_unit(&mut self, length_unit: f32) {
+        if length_unit.is_finite() && length_unit > 1e-4 {
+            self.integration_parameters.length_unit = length_unit;
+        }
     }
 
     #[inline]
@@ -196,6 +233,12 @@ impl PhysicsWorld {
         if vertices.is_empty() || indices.is_empty() {
             return Err(PhysicsError::EmptyMesh);
         }
+        if vertices.iter().any(|v| !v.is_finite()) {
+            return Err(PhysicsError::InvalidParameter {
+                name: "vertices",
+                reason: "must be finite",
+            });
+        }
         validate_scale(desc.transform.scale)?;
 
         let scale = desc.transform.scale;
@@ -217,11 +260,7 @@ impl PhysicsWorld {
         desc: BodyDesc,
         shape: SharedShape,
     ) -> Result<BodyHandle, PhysicsError> {
-        if let Some(mass) = desc.mass
-            && (!mass.is_finite() || mass < 0.0)
-        {
-            return Err(PhysicsError::InvalidMass(mass));
-        }
+        validate_body_params(&desc)?;
 
         let iso = transform_to_isometry(desc.transform);
         let mut rb_builder = match desc.body_type {
@@ -234,7 +273,8 @@ impl PhysicsWorld {
         .linear_damping(desc.linear_damping)
         .angular_damping(desc.angular_damping)
         .gravity_scale(desc.gravity_scale)
-        .ccd_enabled(desc.ccd_enabled);
+        .ccd_enabled(desc.ccd_enabled)
+        .can_sleep(desc.can_sleep);
 
         if desc.lock_rotations {
             rb_builder = rb_builder.lock_rotations();
@@ -242,18 +282,20 @@ impl PhysicsWorld {
         if desc.lock_translations {
             rb_builder = rb_builder.lock_translations();
         }
-        if let Some(mass) = desc.mass {
-            rb_builder = rb_builder.additional_mass(mass);
-        }
 
         let rb_handle = self.rigid_body_set.insert(rb_builder.build());
 
         let mut collider_builder = ColliderBuilder::new(shape)
-            .density(desc.density)
             .restitution(desc.restitution)
             .friction(desc.friction)
             .sensor(desc.is_sensor)
             .collision_groups(to_interaction_groups(desc.collision_groups));
+
+        if let Some(mass) = desc.mass {
+            collider_builder = collider_builder.mass(mass);
+        } else {
+            collider_builder = collider_builder.density(desc.density);
+        }
 
         if desc.enable_collision_events || desc.is_sensor {
             collider_builder = collider_builder.active_events(ActiveEvents::COLLISION_EVENTS);
@@ -268,6 +310,7 @@ impl PhysicsWorld {
         let entry = BodyEntry {
             rb_handle,
             collider_handle,
+            shape: desc.shape,
             scale: desc.transform.scale,
             user_data: desc.user_data,
         };
@@ -349,9 +392,9 @@ impl PhysicsWorld {
             steps_executed += 1;
         }
 
-        // Clamp leftover backlog so a single stall frame cannot spiral into permanent lag.
-        if self.accumulator > self.fixed_timestep * (self.max_substeps as f32) {
-            self.accumulator = 0.0;
+        // Cap leftover backlog after a substep-limited hitch so the next frame does not burst.
+        if steps_executed == self.max_substeps && self.accumulator > self.fixed_timestep {
+            self.accumulator = self.fixed_timestep;
         }
 
         steps_executed
@@ -382,6 +425,18 @@ impl PhysicsWorld {
     /// Drains all collision and sensor events accumulated since the last drain.
     pub fn drain_collision_events(&mut self) -> Drain<'_, CollisionEvent> {
         self.collision_events.drain(..)
+    }
+
+    /// Returns the primitive collider shape stored for a body (before applying `transform.scale`).
+    ///
+    /// # Errors
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    pub fn shape(&self, handle: BodyHandle) -> Result<ColliderShape, PhysicsError> {
+        let entry = self
+            .bodies
+            .get(handle)
+            .ok_or(PhysicsError::InvalidBodyHandle)?;
+        Ok(entry.shape)
     }
 
     /// Returns the current world transform (preserving the body's scale).
@@ -502,13 +557,15 @@ impl PhysicsWorld {
     /// Sets the linear velocity of a body.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown, or
+    /// [`PhysicsError::InvalidParameter`] if `velocity` is non-finite.
     pub fn set_linear_velocity(
         &mut self,
         handle: BodyHandle,
         velocity: Vec3,
         wake_up: bool,
     ) -> Result<(), PhysicsError> {
+        validate_finite_vec3(velocity, "velocity")?;
         let rb = self.rigid_body_mut(handle)?;
         rb.set_linvel(Vector3::new(velocity.x, velocity.y, velocity.z), wake_up);
         Ok(())
@@ -527,13 +584,15 @@ impl PhysicsWorld {
     /// Sets the angular velocity of a body in radians per second.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown, or
+    /// [`PhysicsError::InvalidParameter`] if `velocity` is non-finite.
     pub fn set_angular_velocity(
         &mut self,
         handle: BodyHandle,
         velocity: Vec3,
         wake_up: bool,
     ) -> Result<(), PhysicsError> {
+        validate_finite_vec3(velocity, "velocity")?;
         let rb = self.rigid_body_mut(handle)?;
         rb.set_angvel(Vector3::new(velocity.x, velocity.y, velocity.z), wake_up);
         Ok(())
@@ -542,13 +601,15 @@ impl PhysicsWorld {
     /// Adds a continuous force to a body for the next simulation step.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown, or
+    /// [`PhysicsError::InvalidParameter`] if `force` is non-finite.
     pub fn apply_force(
         &mut self,
         handle: BodyHandle,
         force: Vec3,
         wake_up: bool,
     ) -> Result<(), PhysicsError> {
+        validate_finite_vec3(force, "force")?;
         let rb = self.rigid_body_mut(handle)?;
         rb.add_force(Vector3::new(force.x, force.y, force.z), wake_up);
         Ok(())
@@ -557,13 +618,15 @@ impl PhysicsWorld {
     /// Applies an instantaneous linear impulse to a body.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown, or
+    /// [`PhysicsError::InvalidParameter`] if `impulse` is non-finite.
     pub fn apply_impulse(
         &mut self,
         handle: BodyHandle,
         impulse: Vec3,
         wake_up: bool,
     ) -> Result<(), PhysicsError> {
+        validate_finite_vec3(impulse, "impulse")?;
         let rb = self.rigid_body_mut(handle)?;
         rb.apply_impulse(Vector3::new(impulse.x, impulse.y, impulse.z), wake_up);
         Ok(())
@@ -572,13 +635,15 @@ impl PhysicsWorld {
     /// Adds a continuous torque to a body for the next simulation step.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown, or
+    /// [`PhysicsError::InvalidParameter`] if `torque` is non-finite.
     pub fn apply_torque(
         &mut self,
         handle: BodyHandle,
         torque: Vec3,
         wake_up: bool,
     ) -> Result<(), PhysicsError> {
+        validate_finite_vec3(torque, "torque")?;
         let rb = self.rigid_body_mut(handle)?;
         rb.add_torque(Vector3::new(torque.x, torque.y, torque.z), wake_up);
         Ok(())
@@ -587,13 +652,15 @@ impl PhysicsWorld {
     /// Applies an instantaneous angular impulse to a body.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown, or
+    /// [`PhysicsError::InvalidParameter`] if `torque_impulse` is non-finite.
     pub fn apply_torque_impulse(
         &mut self,
         handle: BodyHandle,
         torque_impulse: Vec3,
         wake_up: bool,
     ) -> Result<(), PhysicsError> {
+        validate_finite_vec3(torque_impulse, "torque_impulse")?;
         let rb = self.rigid_body_mut(handle)?;
         rb.apply_torque_impulse(
             Vector3::new(torque_impulse.x, torque_impulse.y, torque_impulse.z),
@@ -613,13 +680,15 @@ impl PhysicsWorld {
     /// Sets the per-body gravity multiplier.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if `handle` is stale or unknown, or
+    /// [`PhysicsError::InvalidParameter`] if `scale` is non-finite.
     pub fn set_gravity_scale(
         &mut self,
         handle: BodyHandle,
         scale: f32,
         wake_up: bool,
     ) -> Result<(), PhysicsError> {
+        validate_finite_f32(scale, "gravity_scale")?;
         self.rigid_body_mut(handle)?
             .set_gravity_scale(scale, wake_up);
         Ok(())
@@ -654,7 +723,7 @@ impl PhysicsWorld {
         max_distance: f32,
         filter: QueryFilter,
     ) -> Option<RaycastHit> {
-        if !max_distance.is_finite() || max_distance <= 0.0 {
+        if !origin.is_finite() || !max_distance.is_finite() || max_distance <= 0.0 {
             return None;
         }
         let dir_norm = direction.try_normalize()?;
@@ -761,6 +830,8 @@ impl PhysicsWorld {
         body_b: BodyHandle,
         desc: FixedJointDesc,
     ) -> Result<JointHandle, PhysicsError> {
+        validate_finite_vec3(desc.local_anchor_a, "local_anchor_a")?;
+        validate_finite_vec3(desc.local_anchor_b, "local_anchor_b")?;
         let joint = FixedJointBuilder::new()
             .local_anchor1(Point3::new(
                 desc.local_anchor_a.x,
@@ -789,6 +860,14 @@ impl PhysicsWorld {
         desc: RevoluteJointDesc,
     ) -> Result<JointHandle, PhysicsError> {
         let axis_norm = desc.axis.try_normalize().ok_or(PhysicsError::InvalidAxis)?;
+        validate_finite_vec3(desc.local_anchor_a, "local_anchor_a")?;
+        validate_finite_vec3(desc.local_anchor_b, "local_anchor_b")?;
+        if let Some(limits) = desc.limits {
+            validate_joint_limits(limits)?;
+        }
+        if let Some(motor) = desc.motor {
+            validate_joint_motor(motor)?;
+        }
         let rapier_axis = Unit::new_normalize(Vector3::new(axis_norm.x, axis_norm.y, axis_norm.z));
 
         let mut builder = RevoluteJointBuilder::new(rapier_axis)
@@ -808,12 +887,14 @@ impl PhysicsWorld {
             builder = builder.limits([limits.min, limits.max]);
         }
         if let Some(motor) = desc.motor {
-            builder = builder.motor(
-                motor.target_position,
-                motor.target_velocity,
-                motor.stiffness,
-                motor.damping,
-            );
+            builder = builder
+                .motor(
+                    motor.target_position,
+                    motor.target_velocity,
+                    motor.stiffness,
+                    motor.damping,
+                )
+                .motor_model(to_rapier_motor_model(motor.model));
             if let Some(max_force) = motor.max_force {
                 builder = builder.motor_max_force(max_force);
             }
@@ -832,6 +913,8 @@ impl PhysicsWorld {
         body_b: BodyHandle,
         desc: SphericalJointDesc,
     ) -> Result<JointHandle, PhysicsError> {
+        validate_finite_vec3(desc.local_anchor_a, "local_anchor_a")?;
+        validate_finite_vec3(desc.local_anchor_b, "local_anchor_b")?;
         let joint = SphericalJointBuilder::new()
             .local_anchor1(Point3::new(
                 desc.local_anchor_a.x,
@@ -851,24 +934,28 @@ impl PhysicsWorld {
     /// Connects two bodies with a configurable 6-DOF generic joint.
     ///
     /// # Errors
-    /// Returns [`PhysicsError::InvalidBodyHandle`] if either body handle is invalid.
+    /// Returns [`PhysicsError::InvalidBodyHandle`] if either body handle is invalid, or
+    /// [`PhysicsError::InvalidParameter`] if any anchor, limit, or motor parameter is non-finite.
     pub fn add_generic_joint(
         &mut self,
         body_a: BodyHandle,
         body_b: BodyHandle,
         desc: GenericJointDesc,
     ) -> Result<JointHandle, PhysicsError> {
+        validate_finite_vec3(desc.local_anchor_a, "local_anchor_a")?;
+        validate_finite_vec3(desc.local_anchor_b, "local_anchor_b")?;
+        for limits in desc.limits.into_iter().flatten() {
+            validate_joint_limits(limits)?;
+        }
+        for motor in desc.motors.into_iter().flatten() {
+            validate_joint_motor(motor)?;
+        }
+
+        let local_frame1 = local_frame_to_isometry(desc.local_anchor_a, desc.local_basis_a);
+        let local_frame2 = local_frame_to_isometry(desc.local_anchor_b, desc.local_basis_b);
         let mut joint = GenericJointBuilder::new(to_rapier_axes_mask(desc.locked_axes))
-            .local_anchor1(Point3::new(
-                desc.local_anchor_a.x,
-                desc.local_anchor_a.y,
-                desc.local_anchor_a.z,
-            ))
-            .local_anchor2(Point3::new(
-                desc.local_anchor_b.x,
-                desc.local_anchor_b.y,
-                desc.local_anchor_b.z,
-            ))
+            .local_frame1(local_frame1)
+            .local_frame2(local_frame2)
             .contacts_enabled(desc.contacts_enabled)
             .build();
 
@@ -1055,6 +1142,64 @@ fn validate_scale(scale: Vec3) -> Result<(), PhysicsError> {
     Ok(())
 }
 
+fn validate_finite_f32(value: f32, name: &'static str) -> Result<(), PhysicsError> {
+    if !value.is_finite() {
+        return Err(PhysicsError::InvalidParameter {
+            name,
+            reason: "must be finite",
+        });
+    }
+    Ok(())
+}
+
+fn validate_finite_vec3(value: Vec3, name: &'static str) -> Result<(), PhysicsError> {
+    if !value.is_finite() {
+        return Err(PhysicsError::InvalidParameter {
+            name,
+            reason: "must be finite",
+        });
+    }
+    Ok(())
+}
+
+fn validate_body_params(desc: &BodyDesc) -> Result<(), PhysicsError> {
+    if let Some(mass) = desc.mass
+        && (!mass.is_finite() || mass < 0.0)
+    {
+        return Err(PhysicsError::InvalidMass(mass));
+    }
+    validate_finite_f32(desc.linear_damping, "linear_damping")?;
+    validate_finite_f32(desc.angular_damping, "angular_damping")?;
+    validate_finite_f32(desc.friction, "friction")?;
+    validate_finite_f32(desc.restitution, "restitution")?;
+    validate_finite_f32(desc.density, "density")?;
+    if desc.density < 0.0 {
+        return Err(PhysicsError::InvalidParameter {
+            name: "density",
+            reason: "must be non-negative",
+        });
+    }
+    validate_finite_f32(desc.gravity_scale, "gravity_scale")?;
+    Ok(())
+}
+
+fn validate_joint_limits(limits: JointLimits) -> Result<(), PhysicsError> {
+    validate_finite_f32(limits.min, "limits.min")?;
+    validate_finite_f32(limits.max, "limits.max")?;
+    Ok(())
+}
+
+fn validate_joint_motor(motor: JointMotor) -> Result<(), PhysicsError> {
+    validate_finite_f32(motor.target_position, "motor.target_position")?;
+    validate_finite_f32(motor.target_velocity, "motor.target_velocity")?;
+    validate_finite_f32(motor.stiffness, "motor.stiffness")?;
+    validate_finite_f32(motor.damping, "motor.damping")?;
+    if let Some(max_force) = motor.max_force {
+        validate_finite_f32(max_force, "motor.max_force")?;
+    }
+    Ok(())
+}
+
 fn build_scaled_shape(shape: ColliderShape, scale: Vec3) -> Result<SharedShape, PhysicsError> {
     match shape {
         ColliderShape::Cuboid { half_extents } => {
@@ -1126,22 +1271,33 @@ fn build_scaled_shape(shape: ColliderShape, scale: Vec3) -> Result<SharedShape, 
             }
             Ok(SharedShape::cone(scaled_hh, scaled_radius))
         }
+        ColliderShape::HalfSpaceY => Ok(SharedShape::halfspace(Vector3::y_axis())),
     }
 }
 
-fn transform_to_isometry(transform: Transform) -> Isometry3<f32> {
-    let q = if transform.rotation.length_squared() > 1e-10 {
-        transform.rotation.normalize()
+fn sanitize_quat(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if q.is_finite() && len_sq.is_finite() && len_sq > 1e-10 {
+        q.normalize()
     } else {
         Quat::IDENTITY
-    };
-    let translation = Translation3::new(
-        transform.position.x,
-        transform.position.y,
-        transform.position.z,
-    );
+    }
+}
+
+fn local_frame_to_isometry(anchor: Vec3, basis: Quat) -> Isometry3<f32> {
+    let q = sanitize_quat(basis);
+    let translation = Translation3::new(anchor.x, anchor.y, anchor.z);
     let rotation = UnitQuaternion::from_quaternion(Quaternion::new(q.w, q.x, q.y, q.z));
     Isometry3::from_parts(translation, rotation)
+}
+
+fn transform_to_isometry(transform: Transform) -> Isometry3<f32> {
+    let pos = if transform.position.is_finite() {
+        transform.position
+    } else {
+        Vec3::ZERO
+    };
+    local_frame_to_isometry(pos, transform.rotation)
 }
 
 fn isometry_to_transform(iso: &Isometry3<f32>, scale: Vec3) -> Transform {
@@ -1195,7 +1351,15 @@ fn to_rapier_axis(axis: JointAxis) -> RapierJointAxis {
     }
 }
 
+fn to_rapier_motor_model(model: JointMotorModel) -> RapierMotorModel {
+    match model {
+        JointMotorModel::AccelerationBased => RapierMotorModel::AccelerationBased,
+        JointMotorModel::ForceBased => RapierMotorModel::ForceBased,
+    }
+}
+
 fn apply_motor(joint: &mut GenericJoint, axis: RapierJointAxis, motor: JointMotor) {
+    joint.set_motor_model(axis, to_rapier_motor_model(motor.model));
     joint.set_motor(
         axis,
         motor.target_position,
@@ -1476,5 +1640,274 @@ mod tests {
             world.remove_joint(joint),
             Err(PhysicsError::InvalidJointHandle)
         ));
+    }
+
+    #[test]
+    fn explicit_mass_is_not_double_counted_with_density() {
+        let mut world = PhysicsWorld::new();
+        world.set_gravity(Vec3::ZERO);
+
+        let Ok(body) = world.add_body(BodyDesc {
+            body_type: BodyType::Dynamic,
+            shape: ColliderShape::Cuboid {
+                half_extents: Vec3::splat(1.0),
+            },
+            mass: Some(2.5),
+            density: 1.0,
+            ..BodyDesc::default()
+        }) else {
+            panic!("add_body should succeed for valid explicit mass");
+        };
+
+        let Ok(rb) = world.rigid_body(body) else {
+            panic!("rigid_body should exist");
+        };
+        let actual_mass = rb.mass();
+        assert!(
+            (actual_mass - 2.5).abs() < 1e-4,
+            "expected mass ~2.5, got {actual_mass}"
+        );
+
+        assert!(
+            world
+                .apply_impulse(body, Vec3::new(5.0, 0.0, 0.0), true)
+                .is_ok()
+        );
+        world.step_fixed();
+        let Ok(vel) = world.linear_velocity(body) else {
+            panic!("linear_velocity should succeed");
+        };
+        assert!(
+            (vel.x - 2.0).abs() < 1e-4,
+            "expected vx ~2.0 after impulse 5.0 on mass 2.5, got {}",
+            vel.x
+        );
+    }
+
+    #[test]
+    fn generic_joint_applies_local_basis_rotations() {
+        let mut world = PhysicsWorld::new();
+        let Ok(anchor) = world.add_body(BodyDesc {
+            body_type: BodyType::Fixed,
+            ..BodyDesc::default()
+        }) else {
+            panic!("anchor add_body failed");
+        };
+        let Ok(slider) = world.add_body(BodyDesc {
+            body_type: BodyType::Dynamic,
+            ..BodyDesc::default()
+        }) else {
+            panic!("slider add_body failed");
+        };
+
+        // Rotate local X onto world +Y so gravity slides the body vertically along free LinX.
+        let basis = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let locked_all_except_lin_x = JointAxisMask::LIN_Y
+            .union(JointAxisMask::LIN_Z)
+            .union(JointAxisMask::LOCK_ROTATION);
+        let Ok(_joint) = world.add_generic_joint(
+            anchor,
+            slider,
+            GenericJointDesc {
+                locked_axes: locked_all_except_lin_x,
+                local_basis_a: basis,
+                local_basis_b: basis,
+                contacts_enabled: false,
+                ..GenericJointDesc::default()
+            },
+        ) else {
+            panic!("add_generic_joint failed");
+        };
+
+        for _ in 0..30 {
+            world.step_fixed();
+        }
+        let Ok(tf) = world.transform(slider) else {
+            panic!("transform failed");
+        };
+        assert!(
+            tf.position.y < -0.5,
+            "expected vertical slide, got {:?}",
+            tf.position
+        );
+        assert!(tf.position.x.abs() < 1e-3);
+        assert!(tf.position.z.abs() < 1e-3);
+
+        // Non-finite and zero basis quaternions must fall back to identity without producing NaN.
+        let Ok(other) = world.add_body(BodyDesc::default()) else {
+            panic!("other add_body failed");
+        };
+        assert!(
+            world
+                .add_generic_joint(
+                    anchor,
+                    other,
+                    GenericJointDesc {
+                        locked_axes: JointAxisMask::LOCK_ALL,
+                        local_basis_a: Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0),
+                        local_basis_b: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+                        contacts_enabled: false,
+                        ..GenericJointDesc::default()
+                    },
+                )
+                .is_ok()
+        );
+        world.step_fixed();
+        let Ok(other_tf) = world.transform(other) else {
+            panic!("other transform failed");
+        };
+        assert!(other_tf.position.is_finite());
+        assert!(other_tf.rotation.is_finite());
+    }
+
+    #[test]
+    fn nan_and_inf_inputs_are_rejected_or_sanitized() {
+        let mut world = PhysicsWorld::new();
+        let initial_gravity = world.gravity();
+        world.set_gravity(Vec3::new(f32::NAN, -9.81, 0.0));
+        world.set_gravity(Vec3::new(0.0, f32::INFINITY, 0.0));
+        assert_eq!(world.gravity(), initial_gravity);
+
+        let bad_bodies = [
+            BodyDesc {
+                linear_damping: f32::NAN,
+                ..BodyDesc::default()
+            },
+            BodyDesc {
+                angular_damping: f32::INFINITY,
+                ..BodyDesc::default()
+            },
+            BodyDesc {
+                friction: f32::NAN,
+                ..BodyDesc::default()
+            },
+            BodyDesc {
+                restitution: f32::NEG_INFINITY,
+                ..BodyDesc::default()
+            },
+            BodyDesc {
+                density: f32::NAN,
+                ..BodyDesc::default()
+            },
+            BodyDesc {
+                density: -1.0,
+                ..BodyDesc::default()
+            },
+            BodyDesc {
+                gravity_scale: f32::INFINITY,
+                ..BodyDesc::default()
+            },
+            BodyDesc {
+                mass: Some(f32::NAN),
+                ..BodyDesc::default()
+            },
+        ];
+        for desc in bad_bodies {
+            assert!(world.add_body(desc).is_err());
+        }
+
+        let Ok(body_a) = world.add_body(BodyDesc {
+            transform: Transform {
+                position: Vec3::new(f32::NAN, f32::INFINITY, 1.0),
+                rotation: Quat::from_xyzw(f32::INFINITY, 0.0, 0.0, 1.0),
+                scale: Vec3::ONE,
+            },
+            ..BodyDesc::default()
+        }) else {
+            panic!("sanitized transform body should succeed");
+        };
+        let Ok(tf_a) = world.transform(body_a) else {
+            panic!("transform should succeed");
+        };
+        assert_eq!(tf_a.position, Vec3::ZERO);
+        assert!(tf_a.rotation.is_finite());
+
+        let nan_vec = Vec3::new(f32::NAN, 0.0, 0.0);
+        let inf_vec = Vec3::new(0.0, f32::INFINITY, 0.0);
+        assert!(matches!(
+            world.set_linear_velocity(body_a, nan_vec, true),
+            Err(PhysicsError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            world.set_angular_velocity(body_a, inf_vec, true),
+            Err(PhysicsError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            world.apply_force(body_a, nan_vec, true),
+            Err(PhysicsError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            world.apply_impulse(body_a, inf_vec, true),
+            Err(PhysicsError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            world.apply_torque(body_a, nan_vec, true),
+            Err(PhysicsError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            world.apply_torque_impulse(body_a, inf_vec, true),
+            Err(PhysicsError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            world.set_gravity_scale(body_a, f32::NAN, true),
+            Err(PhysicsError::InvalidParameter { .. })
+        ));
+
+        let Ok(body_b) = world.add_body(BodyDesc::default()) else {
+            panic!("body_b add_body failed");
+        };
+        let mut bad_limits = [None; 6];
+        bad_limits[0] = Some(JointLimits {
+            min: f32::NAN,
+            max: 1.0,
+        });
+        let mut bad_motors = [None; 6];
+        bad_motors[0] = Some(JointMotor {
+            target_position: 0.0,
+            target_velocity: 0.0,
+            stiffness: f32::INFINITY,
+            damping: 1.0,
+            max_force: None,
+            model: JointMotorModel::AccelerationBased,
+        });
+
+        let bad_joints = [
+            GenericJointDesc {
+                local_anchor_a: nan_vec,
+                ..GenericJointDesc::default()
+            },
+            GenericJointDesc {
+                local_anchor_b: inf_vec,
+                ..GenericJointDesc::default()
+            },
+            GenericJointDesc {
+                limits: bad_limits,
+                ..GenericJointDesc::default()
+            },
+            GenericJointDesc {
+                motors: bad_motors,
+                ..GenericJointDesc::default()
+            },
+        ];
+        for desc in bad_joints {
+            assert!(matches!(
+                world.add_generic_joint(body_a, body_b, desc),
+                Err(PhysicsError::InvalidParameter { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn step_clamps_accumulator_after_hitch_to_prevent_next_frame_burst() {
+        let mut world = PhysicsWorld::new();
+        assert!(world.set_fixed_timestep(1.0 / 60.0).is_ok());
+        world.set_max_substeps(4);
+
+        // Hitch of 7.5 steps runs max_substeps (4) and clamps leftover 3.5 steps to 1.0 step.
+        assert_eq!(world.step(7.5 / 60.0), 4);
+        // Next normal frame adds 1.0 step to the clamped 1.0 step (2 steps, not a 4-step burst).
+        assert_eq!(world.step(1.0 / 60.0), 2);
+        // Subsequent normal frames settle back to 1 step per frame.
+        assert_eq!(world.step(1.0 / 60.0), 1);
     }
 }

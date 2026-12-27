@@ -29,6 +29,34 @@ impl SurfaceConfig {
     }
 }
 
+/// Acquired swapchain frame with suboptimal status metadata.
+#[derive(Debug)]
+pub struct SurfaceFrame {
+    texture: wgpu::SurfaceTexture,
+}
+
+impl SurfaceFrame {
+    #[inline]
+    pub const fn is_suboptimal(&self) -> bool {
+        self.texture.suboptimal
+    }
+
+    #[inline]
+    pub const fn texture(&self) -> &wgpu::SurfaceTexture {
+        &self.texture
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> wgpu::SurfaceTexture {
+        self.texture
+    }
+
+    #[inline]
+    pub fn present(self) {
+        self.texture.present();
+    }
+}
+
 /// Safe wrapper over a `wgpu::Surface<'window>` that negotiates formats, present modes,
 /// and alpha modes without panicking or stalling the GPU on resize.
 #[derive(Debug)]
@@ -131,6 +159,11 @@ impl<'window> SurfaceTarget<'window> {
         }
     }
 
+    /// Reconfigures the surface with its current configuration (for example, after a suboptimal frame).
+    pub fn reconfigure(&self, ctx: &GpuContext) {
+        self.surface.configure(ctx.device(), &self.config);
+    }
+
     /// Acquires the next frame, automatically reconfiguring once on `Outdated`/`Lost`.
     pub fn acquire(&self, ctx: &GpuContext) -> Result<wgpu::SurfaceTexture, GpuError> {
         match self.surface.get_current_texture() {
@@ -141,6 +174,13 @@ impl<'window> SurfaceTarget<'window> {
             }
             Err(err) => Err(GpuError::SurfaceAcquire(err)),
         }
+    }
+
+    /// Acquires the next frame wrapped in [`SurfaceFrame`] with suboptimal status inspection.
+    pub fn acquire_frame(&self, ctx: &GpuContext) -> Result<SurfaceFrame, GpuError> {
+        Ok(SurfaceFrame {
+            texture: self.acquire(ctx)?,
+        })
     }
 }
 
@@ -159,11 +199,37 @@ fn pick_present_mode(
     supported: &[wgpu::PresentMode],
     desired: wgpu::PresentMode,
 ) -> wgpu::PresentMode {
-    if supported.contains(&desired) {
-        desired
-    } else {
-        wgpu::PresentMode::Fifo
+    let fallbacks: &[wgpu::PresentMode] = match desired {
+        wgpu::PresentMode::Mailbox => &[
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Fifo,
+        ],
+        wgpu::PresentMode::Immediate => &[
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Fifo,
+        ],
+        wgpu::PresentMode::FifoRelaxed => {
+            &[wgpu::PresentMode::FifoRelaxed, wgpu::PresentMode::Fifo]
+        }
+        other => {
+            if supported.contains(&other) {
+                return other;
+            }
+            &[wgpu::PresentMode::Fifo]
+        }
+    };
+    for &candidate in fallbacks {
+        if supported.contains(&candidate) {
+            return candidate;
+        }
     }
+    supported
+        .first()
+        .copied()
+        .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
 fn pick_alpha_mode(
@@ -177,4 +243,31 @@ fn pick_alpha_mode(
         .first()
         .copied()
         .unwrap_or(wgpu::CompositeAlphaMode::Opaque)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_present_mode_follows_fallback_chains() {
+        assert_eq!(
+            pick_present_mode(
+                &[wgpu::PresentMode::Fifo, wgpu::PresentMode::FifoRelaxed],
+                wgpu::PresentMode::Mailbox
+            ),
+            wgpu::PresentMode::FifoRelaxed
+        );
+        assert_eq!(
+            pick_present_mode(
+                &[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox],
+                wgpu::PresentMode::Immediate
+            ),
+            wgpu::PresentMode::Mailbox
+        );
+        assert_eq!(
+            pick_present_mode(&[wgpu::PresentMode::Fifo], wgpu::PresentMode::Immediate),
+            wgpu::PresentMode::Fifo
+        );
+    }
 }

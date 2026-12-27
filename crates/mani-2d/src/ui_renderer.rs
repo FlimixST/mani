@@ -10,6 +10,7 @@ use mani_gpu::{
     TextureId,
 };
 use mani_shader::{ShaderId, ShaderRegistry};
+use rustc_hash::FxHashMap;
 
 use crate::atlas::{Atlas, GpuAtlas};
 use crate::draw_list::{ClipRect, DrawListId, UiDrawCommand, UiDrawList, UiQuad};
@@ -34,19 +35,14 @@ struct UiQuad {
     uv_min: vec2<f32>,
     uv_max: vec2<f32>,
     color: vec4<f32>,
-    color_end: vec4<f32>,
-    border_color: vec4<f32>,
-    corner_radii: vec4<f32>,
+    color_secondary: vec4<f32>,
     clip_rect: vec4<f32>,
-    clip_radii: vec4<f32>,
-    border_width: f32,
-    shadow_blur: f32,
-    gradient_angle: f32,
+    corner_radii_packed: vec2<u32>,
+    clip_radii_packed: vec2<u32>,
+    param0: f32,
+    param1: f32,
     kind: u32,
     flags: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 };
 
 struct VertexOut {
@@ -54,7 +50,11 @@ struct VertexOut {
     @location(0) local_px: vec2<f32>,
     @location(1) screen_px: vec2<f32>,
     @location(2) uv: vec2<f32>,
-    @location(3) @interpolate(flat) instance_idx: u32,
+    @location(3) norm_uv: vec2<f32>,
+    @location(4) @interpolate(flat) instance_idx: u32,
+    @location(5) @interpolate(flat) clip_center: vec2<f32>,
+    @location(6) @interpolate(flat) clip_half: vec2<f32>,
+    @location(7) @interpolate(flat) gamma_exp: f32,
 };
 
 @group(0) @binding(0) var<uniform> view: UiViewUniform;
@@ -63,6 +63,16 @@ struct VertexOut {
 @group(2) @binding(1) var tex_sampler: sampler;
 @group(3) @binding(0) var color_glyph_tex: texture_2d<f32>;
 @group(3) @binding(1) var color_glyph_sampler: sampler;
+
+fn unpack_radii(packed: vec2<u32>) -> vec4<f32> {
+    let scale = 1.0 / 16.0;
+    return vec4<f32>(
+        f32(packed.x & 0xFFFFu),
+        f32(packed.x >> 16u),
+        f32(packed.y & 0xFFFFu),
+        f32(packed.y >> 16u),
+    ) * scale;
+}
 
 fn rounded_box_sdf(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
     let r_right = select(radii.z, radii.y, p.y < 0.0);
@@ -79,104 +89,121 @@ fn vs_main(
     @builtin(instance_index) iid: u32,
 ) -> VertexOut {
     let q = quads[iid];
-    var corner = vec2<f32>(0.0, 0.0);
-    switch vid {
-        case 0u: { corner = vec2<f32>(0.0, 0.0); }
-        case 1u: { corner = vec2<f32>(1.0, 0.0); }
-        case 2u: { corner = vec2<f32>(1.0, 1.0); }
-        case 3u: { corner = vec2<f32>(0.0, 0.0); }
-        case 4u: { corner = vec2<f32>(1.0, 1.0); }
-        default: { corner = vec2<f32>(0.0, 1.0); }
-    }
+    let corner = vec2<f32>(f32(vid & 1u), f32((vid >> 1u) & 1u));
 
-    let screen_px = q.pos + corner * q.size;
+    let q_min = q.pos;
+    let q_max = q.pos + q.size;
+    let clipped_min = max(q_min, q.clip_rect.xy);
+    let clipped_max = min(q_max, q.clip_rect.zw);
+    let valid_max = max(clipped_min, clipped_max);
+    let screen_px = mix(clipped_min, valid_max, corner);
+    let local_px = screen_px - q.pos;
+    let norm_uv = local_px / max(q.size, vec2<f32>(1e-5, 1e-5));
+
     let inv_vp = 1.0 / max(view.viewport, vec2<f32>(1.0, 1.0));
     let ndc_x = screen_px.x * inv_vp.x * 2.0 - 1.0;
     let ndc_y = 1.0 - screen_px.y * inv_vp.y * 2.0;
 
+    let clip_half = max((q.clip_rect.zw - q.clip_rect.xy) * 0.5, vec2<f32>(0.0));
+    let clip_center = q.clip_rect.xy + clip_half;
+    let fg_luma = dot(q.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let gamma_exp = mix(1.15, 0.58, fg_luma);
+
     var out: VertexOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.local_px = corner * q.size;
+    out.local_px = local_px;
     out.screen_px = screen_px;
-    out.uv = mix(q.uv_min, q.uv_max, corner);
+    out.uv = mix(q.uv_min, q.uv_max, norm_uv);
+    out.norm_uv = norm_uv;
     out.instance_idx = iid;
+    out.clip_center = clip_center;
+    out.clip_half = clip_half;
+    out.gamma_exp = gamma_exp;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let q = quads[in.instance_idx];
-    let in_clip_bounds = in.screen_px.x >= q.clip_rect.x && in.screen_px.y >= q.clip_rect.y &&
-        in.screen_px.x <= q.clip_rect.z && in.screen_px.y <= q.clip_rect.w;
-    var clip_mask = select(0.0, 1.0, in_clip_bounds);
-    let max_clip_r = max(
-        max(q.clip_radii.x, q.clip_radii.y),
-        max(q.clip_radii.z, q.clip_radii.w),
-    );
-    if (clip_mask > 0.0 && max_clip_r > 0.0) {
-        let clip_half = max((q.clip_rect.zw - q.clip_rect.xy) * 0.5, vec2<f32>(0.0));
-        let clip_center = q.clip_rect.xy + clip_half;
-        let clip_dist = rounded_box_sdf(in.screen_px - clip_center, clip_half, q.clip_radii);
+    var clip_mask = 1.0;
+    if ((q.clip_radii_packed.x | q.clip_radii_packed.y) != 0u) {
+        let clip_radii = unpack_radii(q.clip_radii_packed);
+        let clip_dist = rounded_box_sdf(in.screen_px - in.clip_center, in.clip_half, clip_radii);
         clip_mask = smoothstep(0.5, -0.5, clip_dist);
+        if (clip_mask <= 0.0) {
+            discard;
+        }
     }
 
-    let half_size = q.size * 0.5;
-    let centered = in.local_px - half_size;
-    let dist = rounded_box_sdf(centered, half_size, q.corner_radii);
-    let shape_alpha = smoothstep(0.5, -0.5, dist);
-
     var out_color = q.color;
-    if (q.kind == 1u) {
-        let norm_p = (in.local_px / max(q.size, vec2<f32>(1.0, 1.0))) - vec2<f32>(0.5);
+    if (q.kind == 3u) {
+        let mask = textureSampleLevel(tex, tex_sampler, in.uv, 0.0).r;
+        var alpha = mask * q.color.a;
+        if (view.is_srgb_target == 0u) {
+            alpha = pow(max(mask, 0.0), in.gamma_exp) * q.color.a;
+        }
+        out_color = vec4<f32>(q.color.rgb, alpha);
+    } else if (q.kind == 5u) {
+        let glyph = textureSampleLevel(color_glyph_tex, color_glyph_sampler, in.uv, 0.0);
+        out_color = vec4<f32>(glyph.rgb, glyph.a * q.color.a);
+    } else if (q.kind == 4u) {
+        let half_size = q.size * 0.5;
+        let centered = in.local_px - half_size;
+        let blur = max(q.param0, 1.0);
+        let inset = half_size - vec2<f32>(blur * 2.0);
+        let radii = unpack_radii(q.corner_radii_packed);
+        let shadow_dist = rounded_box_sdf(centered, max(inset, vec2<f32>(1.0)), radii);
+        let falloff = 1.0 - smoothstep(-blur, blur, shadow_dist);
+        out_color = vec4<f32>(q.color.rgb, q.color.a * falloff * falloff);
+    } else if (q.kind == 1u) {
+        let norm_p = in.norm_uv - vec2<f32>(0.5);
         var t: f32;
         if ((q.flags & 4u) != 0u) {
             t = clamp(length(norm_p * 2.0), 0.0, 1.0);
         } else {
-            let dir = vec2<f32>(cos(q.gradient_angle), sin(q.gradient_angle));
+            let dir = vec2<f32>(q.param0, q.param1);
             t = clamp(dot(norm_p, dir) + 0.5, 0.0, 1.0);
         }
-        out_color = mix(q.color, q.color_end, t);
-        out_color.a *= shape_alpha;
-    } else if (q.kind == 2u) {
-        let tex_sample = textureSample(tex, tex_sampler, in.uv);
-        out_color = tex_sample * q.color;
-        out_color.a *= shape_alpha;
-    } else if (q.kind == 3u) {
-        let mask = textureSample(tex, tex_sampler, in.uv).a;
-        var alpha = mask * q.color.a;
-        if (view.is_srgb_target == 0u) {
-            let fg_luma = dot(q.color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let gamma_exp = mix(1.15, 0.58, fg_luma);
-            alpha = pow(max(mask, 0.0), gamma_exp) * q.color.a;
+        out_color = mix(q.color, q.color_secondary, t);
+        if ((q.corner_radii_packed.x | q.corner_radii_packed.y) != 0u) {
+            let half_size = q.size * 0.5;
+            let radii = unpack_radii(q.corner_radii_packed);
+            let dist = rounded_box_sdf(in.local_px - half_size, half_size, radii);
+            out_color.a *= smoothstep(0.5, -0.5, dist);
         }
-        out_color = vec4<f32>(q.color.rgb, alpha);
-    } else if (q.kind == 4u) {
-        let blur = max(q.shadow_blur, 1.0);
-        let inset = half_size - vec2<f32>(blur * 2.0);
-        let shadow_dist = rounded_box_sdf(centered, max(inset, vec2<f32>(1.0)), q.corner_radii);
-        let falloff = 1.0 - smoothstep(-blur, blur, shadow_dist);
-        out_color = vec4<f32>(q.color.rgb, q.color.a * falloff * falloff);
-    } else if (q.kind == 5u) {
-        let glyph = textureSample(color_glyph_tex, color_glyph_sampler, in.uv);
-        out_color = vec4<f32>(glyph.rgb, glyph.a * q.color.a);
+    } else if (q.kind == 2u) {
+        let tex_sample = textureSampleLevel(tex, tex_sampler, in.uv, 0.0);
+        out_color = tex_sample * q.color;
+        if ((q.corner_radii_packed.x | q.corner_radii_packed.y) != 0u) {
+            let half_size = q.size * 0.5;
+            let radii = unpack_radii(q.corner_radii_packed);
+            let dist = rounded_box_sdf(in.local_px - half_size, half_size, radii);
+            out_color.a *= smoothstep(0.5, -0.5, dist);
+        }
     } else {
-        if ((q.flags & 1u) != 0u && q.border_width > 0.0) {
-            let inner_alpha = smoothstep(0.5, -0.5, dist + q.border_width);
+        let has_border = (q.flags & 1u) != 0u && q.param0 > 0.0;
+        let has_radii = (q.corner_radii_packed.x | q.corner_radii_packed.y) != 0u;
+        if (has_border) {
+            let half_size = q.size * 0.5;
+            let radii = unpack_radii(q.corner_radii_packed);
+            let dist = rounded_box_sdf(in.local_px - half_size, half_size, radii);
+            let shape_alpha = smoothstep(0.5, -0.5, dist);
+            let inner_alpha = smoothstep(0.5, -0.5, dist + q.param0);
             let fill_pre = vec4<f32>(q.color.rgb * q.color.a, q.color.a);
-            let border_pre = vec4<f32>(q.border_color.rgb * q.border_color.a, q.border_color.a);
+            let border_pre = vec4<f32>(q.color_secondary.rgb * q.color_secondary.a, q.color_secondary.a);
             let blended = mix(border_pre, fill_pre, inner_alpha);
             let final_a = blended.a * shape_alpha;
             let rgb = select(vec3<f32>(0.0), blended.rgb / max(blended.a, 1e-4), blended.a > 1e-4);
             out_color = vec4<f32>(rgb, final_a);
-        } else {
-            out_color.a *= shape_alpha;
+        } else if (has_radii) {
+            let half_size = q.size * 0.5;
+            let radii = unpack_radii(q.corner_radii_packed);
+            let dist = rounded_box_sdf(in.local_px - half_size, half_size, radii);
+            out_color.a *= smoothstep(0.5, -0.5, dist);
         }
     }
 
     out_color.a *= clip_mask;
-    if (out_color.a <= 0.0001) {
-        discard;
-    }
     if (view.premultiply_output != 0u) {
         out_color = vec4<f32>(out_color.rgb * out_color.a, out_color.a);
     }
@@ -212,6 +239,13 @@ struct CustomUiPipelineKey {
 struct CachedTextureBg {
     bind_group: wgpu::BindGroup,
     last_used_frame: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundGroup2 {
+    None,
+    Atlas,
+    Texture(TextureId),
 }
 
 #[derive(Debug)]
@@ -296,7 +330,7 @@ pub struct UiRenderer {
     last_draw_list: Option<(DrawListId, Version)>,
     atlas: SyncedAtlas,
     color_atlas: SyncedAtlas,
-    texture_bind_groups: HashMap<TextureId, CachedTextureBg>,
+    texture_bind_groups: FxHashMap<TextureId, CachedTextureBg>,
     frame_index: u64,
 }
 
@@ -425,7 +459,7 @@ impl UiRenderer {
             last_draw_list: None,
             atlas,
             color_atlas,
-            texture_bind_groups: HashMap::new(),
+            texture_bind_groups: FxHashMap::default(),
             frame_index: 0,
         })
     }
@@ -441,28 +475,31 @@ impl UiRenderer {
         self.uniform_ring.reset();
     }
 
-    /// Uploads only the dirty row band of `atlas` (or full atlas if ID/dimensions changed).
+    /// Uploads only dirty regions of `atlas` (or full atlas if ID/dimensions/format changed).
     ///
     /// Returns `true` when GPU texture data was uploaded and `false` when already in sync.
     pub fn sync_atlas(&mut self, ctx: &GpuContext, atlas: &mut Atlas) -> bool {
         self.atlas.sync(ctx, &self.texture_layout, atlas)
     }
 
-    /// Uploads only the dirty row band of the RGBA color glyph atlas.
+    /// Uploads only dirty regions of the RGBA color glyph atlas.
     ///
     /// Returns `true` when GPU texture data was uploaded and `false` when already in sync.
     pub fn sync_color_atlas(&mut self, ctx: &GpuContext, atlas: &mut Atlas) -> bool {
         self.color_atlas.sync(ctx, &self.texture_layout, atlas)
     }
 
-    /// Syncs both the mask atlas and RGBA color glyph atlas of `font_atlas`.
+    /// Syncs the mask atlas and (when allocated) the RGBA color glyph atlas of `font_atlas`.
     pub fn sync_font_atlas(&mut self, ctx: &GpuContext, font_atlas: &mut FontAtlas) -> bool {
         let mask_synced = self
             .atlas
             .sync(ctx, &self.texture_layout, font_atlas.atlas_mut());
-        let color_synced =
+        let color_synced = if font_atlas.has_color_atlas() {
             self.color_atlas
-                .sync(ctx, &self.texture_layout, font_atlas.color_atlas_mut());
+                .sync(ctx, &self.texture_layout, font_atlas.color_atlas_mut())
+        } else {
+            false
+        };
         mask_synced || color_synced
     }
 
@@ -580,6 +617,9 @@ impl UiRenderer {
     /// Encodes all prepared UI draw commands into `pass`.
     pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, prepared: &'a PreparedUiPass) {
         let mut scissor_narrowed = false;
+        let mut ui_pipeline_bound = false;
+        let mut bound_group2 = BoundGroup2::None;
+
         for cmd in &prepared.commands {
             match cmd {
                 PreparedUiCommand::AtlasQuads { range } => {
@@ -592,12 +632,22 @@ impl UiRenderer {
                         );
                         scissor_narrowed = false;
                     }
-                    pass.set_pipeline(&prepared.pipeline);
-                    pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
-                    pass.set_bind_group(1, &self.quad_bind_group, &[]);
-                    pass.set_bind_group(2, &self.atlas.bind_group, &[]);
-                    pass.set_bind_group(3, &self.color_atlas.bind_group, &[]);
-                    pass.draw(0..6, range.clone());
+                    if !ui_pipeline_bound {
+                        pass.set_pipeline(&prepared.pipeline);
+                        pass.set_bind_group(
+                            0,
+                            &self.view_bind_group,
+                            &[prepared.view_uniform_offset],
+                        );
+                        pass.set_bind_group(1, &self.quad_bind_group, &[]);
+                        pass.set_bind_group(3, &self.color_atlas.bind_group, &[]);
+                        ui_pipeline_bound = true;
+                    }
+                    if bound_group2 != BoundGroup2::Atlas {
+                        pass.set_bind_group(2, &self.atlas.bind_group, &[]);
+                        bound_group2 = BoundGroup2::Atlas;
+                    }
+                    pass.draw(0..4, range.clone());
                 }
                 PreparedUiCommand::TexturedQuads { texture_id, range } => {
                     let Some(entry) = self.texture_bind_groups.get(texture_id) else {
@@ -612,12 +662,23 @@ impl UiRenderer {
                         );
                         scissor_narrowed = false;
                     }
-                    pass.set_pipeline(&prepared.pipeline);
-                    pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
-                    pass.set_bind_group(1, &self.quad_bind_group, &[]);
-                    pass.set_bind_group(2, &entry.bind_group, &[]);
-                    pass.set_bind_group(3, &self.color_atlas.bind_group, &[]);
-                    pass.draw(0..6, range.clone());
+                    if !ui_pipeline_bound {
+                        pass.set_pipeline(&prepared.pipeline);
+                        pass.set_bind_group(
+                            0,
+                            &self.view_bind_group,
+                            &[prepared.view_uniform_offset],
+                        );
+                        pass.set_bind_group(1, &self.quad_bind_group, &[]);
+                        pass.set_bind_group(3, &self.color_atlas.bind_group, &[]);
+                        ui_pipeline_bound = true;
+                    }
+                    let target_group2 = BoundGroup2::Texture(*texture_id);
+                    if bound_group2 != target_group2 {
+                        pass.set_bind_group(2, &entry.bind_group, &[]);
+                        bound_group2 = target_group2;
+                    }
+                    pass.draw(0..4, range.clone());
                 }
                 PreparedUiCommand::CustomShader {
                     pipeline,
@@ -627,6 +688,8 @@ impl UiRenderer {
                     pass.set_pipeline(pipeline);
                     pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                     scissor_narrowed = true;
+                    ui_pipeline_bound = false;
+                    bound_group2 = BoundGroup2::None;
                     pass.set_bind_group(0, &self.view_bind_group, &[prepared.view_uniform_offset]);
                     pass.set_bind_group(1, &self.custom_uniform_bind_group, &[*uniform_offset]);
                     pass.draw(0..6, 0..1);
@@ -682,7 +745,7 @@ impl UiRenderer {
         let shader_id = self.shader_id;
         let pipeline_layout = &self.pipeline_layout;
         self.pipelines.get_or_create_render(key, || {
-            let (module, _) = shaders.create_wgpu_module(ctx.device(), shader_id, &[])?;
+            let module = shaders.get_or_create_wgpu_module(ctx.device(), shader_id, &[])?;
             Ok(ctx
                 .device()
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -704,7 +767,10 @@ impl UiRenderer {
                         })],
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                     }),
-                    primitive: wgpu::PrimitiveState::default(),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
@@ -732,7 +798,7 @@ impl UiRenderer {
         };
         let layout = &self.custom_pipeline_layout;
         self.custom_pipelines.get_or_create_render(key, || {
-            let (module, _) = shaders.create_wgpu_module(ctx.device(), shader_id, &[])?;
+            let module = shaders.get_or_create_wgpu_module(ctx.device(), shader_id, &[])?;
             Ok(ctx
                 .device()
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -817,7 +883,7 @@ fn create_texture_bg(
     })
 }
 
-fn evict_oldest_texture_bg(map: &mut HashMap<TextureId, CachedTextureBg>) {
+fn evict_oldest_texture_bg(map: &mut FxHashMap<TextureId, CachedTextureBg>) {
     if let Some((&oldest_key, _)) = map.iter().min_by_key(|(_, v)| v.last_used_frame) {
         map.remove(&oldest_key);
     }

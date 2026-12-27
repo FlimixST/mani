@@ -17,7 +17,7 @@ render3d = ["dep:mani-render"]
 anim = ["dep:mani-anim"]
 physics = ["dep:mani-physics"]
 audio = ["dep:mani-audio"]
-mmd = ["dep:mani-mmd", "anim", "physics"]
+mmd = ["dep:mani-mmd", "anim"]
 app = ["dep:mani-app"]
 vulkan-dmabuf = ["mani-gpu/vulkan-dmabuf"]
 

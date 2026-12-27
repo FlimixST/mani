@@ -1,9 +1,12 @@
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 use crate::device::GpuContext;
 use crate::texture::TextureId;
+
+const DEFAULT_MAX_POOLED_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransientTextureDesc {
@@ -25,18 +28,21 @@ pub struct PooledTexture {
 struct PoolEntry {
     tex: Arc<PooledTexture>,
     last_used_frame: u64,
+    byte_size: usize,
     in_use: bool,
 }
 
 /// Reusable pool for transient render targets (blur pyramids, post-process ping-pong, shadow temp).
 ///
 /// Eliminates per-frame `create_texture` churn while automatically evicting textures
-/// that go unused for `max_idle_frames`.
+/// that go unused for `max_idle_frames` or exceed the VRAM byte budget.
 #[derive(Debug)]
 pub struct TransientTexturePool {
-    buckets: HashMap<TransientTextureDesc, Vec<PoolEntry>>,
+    buckets: FxHashMap<TransientTextureDesc, Vec<PoolEntry>>,
     frame_index: u64,
     max_idle_frames: u64,
+    pooled_bytes: usize,
+    max_pooled_bytes: usize,
 }
 
 impl Default for TransientTexturePool {
@@ -48,10 +54,24 @@ impl Default for TransientTexturePool {
 impl TransientTexturePool {
     pub fn new(max_idle_frames: u64) -> Self {
         Self {
-            buckets: HashMap::new(),
+            buckets: FxHashMap::default(),
             frame_index: 0,
             max_idle_frames: max_idle_frames.max(1),
+            pooled_bytes: 0,
+            max_pooled_bytes: DEFAULT_MAX_POOLED_BYTES,
         }
+    }
+
+    /// Sets the soft VRAM byte budget used to evict idle textures when pooled memory grows large.
+    #[must_use]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_pooled_bytes = max_bytes;
+        self
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_pooled_bytes = max_bytes;
+        self.evict_over_budget();
     }
 
     /// Marks all pooled textures available for the new frame and evicts stale ones.
@@ -59,22 +79,37 @@ impl TransientTexturePool {
         self.frame_index = self.frame_index.wrapping_add(1);
         let cutoff = self.frame_index.saturating_sub(self.max_idle_frames);
 
+        let mut removed_bytes = 0usize;
         self.buckets.retain(|_, entries| {
             for entry in entries.iter_mut() {
                 entry.in_use = false;
             }
-            entries.retain(|entry| entry.last_used_frame >= cutoff);
+            entries.retain(|entry| {
+                let keep = entry.last_used_frame >= cutoff;
+                if !keep {
+                    removed_bytes = removed_bytes.saturating_add(entry.byte_size);
+                }
+                keep
+            });
             !entries.is_empty()
         });
+        self.pooled_bytes = self.pooled_bytes.saturating_sub(removed_bytes);
+        self.evict_over_budget();
     }
 
     /// Acquires an unused texture matching `desc`, allocating a new GPU texture only on miss.
     pub fn acquire(&mut self, ctx: &GpuContext, desc: TransientTextureDesc) -> Arc<PooledTexture> {
-        let entries = self.buckets.entry(desc).or_default();
-        if let Some(entry) = entries.iter_mut().find(|e| !e.in_use) {
-            entry.in_use = true;
-            entry.last_used_frame = self.frame_index;
-            return Arc::clone(&entry.tex);
+        if let Some(entries) = self.buckets.get_mut(&desc) {
+            if let Some(entry) = entries.iter_mut().find(|e| !e.in_use) {
+                entry.in_use = true;
+                entry.last_used_frame = self.frame_index;
+                return Arc::clone(&entry.tex);
+            }
+        }
+
+        let byte_size = estimate_transient_bytes(desc);
+        if self.pooled_bytes.saturating_add(byte_size) > self.max_pooled_bytes {
+            self.evict_idle_for(byte_size);
         }
 
         let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
@@ -98,21 +133,90 @@ impl TransientTexturePool {
             view,
             desc,
         });
-        entries.push(PoolEntry {
+        self.buckets.entry(desc).or_default().push(PoolEntry {
             tex: Arc::clone(&tex),
             last_used_frame: self.frame_index,
+            byte_size,
             in_use: true,
         });
+        self.pooled_bytes = self.pooled_bytes.saturating_add(byte_size);
         tex
+    }
+
+    /// Releases all idle textures immediately without affecting textures currently in use.
+    pub fn trim(&mut self) {
+        let mut removed_bytes = 0usize;
+        self.buckets.retain(|_, entries| {
+            entries.retain(|entry| {
+                if !entry.in_use {
+                    removed_bytes = removed_bytes.saturating_add(entry.byte_size);
+                    false
+                } else {
+                    true
+                }
+            });
+            !entries.is_empty()
+        });
+        self.pooled_bytes = self.pooled_bytes.saturating_sub(removed_bytes);
     }
 
     pub fn cached_count(&self) -> usize {
         self.buckets.values().map(Vec::len).sum()
     }
 
+    #[inline]
+    pub const fn pooled_bytes(&self) -> usize {
+        self.pooled_bytes
+    }
+
     pub fn clear(&mut self) {
         self.buckets.clear();
+        self.pooled_bytes = 0;
     }
+
+    fn evict_over_budget(&mut self) {
+        if self.pooled_bytes <= self.max_pooled_bytes {
+            return;
+        }
+        self.evict_idle_for(0);
+    }
+
+    fn evict_idle_for(&mut self, incoming_bytes: usize) {
+        while self.pooled_bytes.saturating_add(incoming_bytes) > self.max_pooled_bytes {
+            let mut oldest: Option<(TransientTextureDesc, usize, u64)> = None;
+            for (&desc, entries) in &self.buckets {
+                for (idx, entry) in entries.iter().enumerate() {
+                    if entry.in_use {
+                        continue;
+                    }
+                    let replace = match oldest {
+                        None => true,
+                        Some((_, _, frame)) => entry.last_used_frame < frame,
+                    };
+                    if replace {
+                        oldest = Some((desc, idx, entry.last_used_frame));
+                    }
+                }
+            }
+            let Some((desc, idx, _)) = oldest else {
+                break;
+            };
+            if let Some(entries) = self.buckets.get_mut(&desc) {
+                let removed = entries.swap_remove(idx);
+                self.pooled_bytes = self.pooled_bytes.saturating_sub(removed.byte_size);
+                if entries.is_empty() {
+                    self.buckets.remove(&desc);
+                }
+            }
+        }
+    }
+}
+
+fn estimate_transient_bytes(desc: TransientTextureDesc) -> usize {
+    let bpp = desc.format.block_copy_size(None).unwrap_or(4) as usize;
+    (desc.width.get() as usize)
+        .saturating_mul(desc.height.get() as usize)
+        .saturating_mul(bpp)
 }
 
 #[cfg(test)]

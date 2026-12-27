@@ -4,8 +4,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use mani_gpu::{
-    BlendMode, DynamicBuffer, FrameUniformRing, GpuContext, MsaaSamples, PipelineCache,
-    RenderPipelineKey,
+    BlendMode, FrameUniformRing, GpuContext, MsaaSamples, PipelineCache, RenderPipelineKey,
 };
 use mani_shader::{ShaderId, ShaderRegistry};
 
@@ -92,7 +91,9 @@ pub struct ParticlePass {
     bgl: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     uniform_ring: FrameUniformRing,
-    instances: DynamicBuffer<ParticleDrawInstance>,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    instance_cursor: usize,
     pipelines: PipelineCache<RenderPipelineKey>,
 }
 
@@ -116,26 +117,25 @@ impl ParticlePass {
 
         let uniform_ring = FrameUniformRing::new(ctx, 4 * 1024);
         let bind_group = create_particle_bind_group(device, &bgl, &uniform_ring);
-        let instances = DynamicBuffer::new(
-            ctx,
-            256,
-            wgpu::BufferUsages::VERTEX,
-            "mani_particle_3d_instances",
-        )?;
+        let initial_cap = 256usize;
+        let instance_buffer = create_particle_instance_buffer(device, initial_cap);
 
         Ok(Self {
             shader_id: particle_shader,
             bgl,
             bind_group,
             uniform_ring,
-            instances,
+            instance_buffer,
+            instance_capacity: initial_cap,
+            instance_cursor: 0,
             pipelines: PipelineCache::new(),
         })
     }
 
-    /// Resets the per-frame dynamic uniform ring. Call once at frame start.
+    /// Resets per-frame dynamic uniform ring and instance append cursor. Call once at frame start.
     pub fn begin_frame(&mut self) {
         self.uniform_ring.reset();
+        self.instance_cursor = 0;
     }
 
     pub fn invalidate_pipelines(&mut self) {
@@ -164,7 +164,7 @@ impl ParticlePass {
         let bgl = &self.bgl;
         self.pipelines
             .get_or_create_render(key, || -> Result<_, RenderError> {
-                let (module, _) = shaders.create_wgpu_module(ctx.device(), shader_id, &[])?;
+                let module = shaders.get_or_create_wgpu_module(ctx.device(), shader_id, &[])?;
                 let layout = ctx
                     .device()
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -233,7 +233,32 @@ impl ParticlePass {
             return Ok(());
         }
 
-        let count = self.instances.upload(ctx, particles)?;
+        let count = u32::try_from(particles.len()).map_err(|_| {
+            RenderError::Gpu(mani_gpu::GpuError::BufferOverflow {
+                bytes: particles
+                    .len()
+                    .saturating_mul(size_of::<ParticleDrawInstance>()),
+            })
+        })?;
+        let needed = self.instance_cursor.saturating_add(particles.len());
+        if needed > self.instance_capacity {
+            let next_cap = needed
+                .next_power_of_two()
+                .max(self.instance_capacity.saturating_mul(2));
+            self.instance_buffer = create_particle_instance_buffer(ctx.device(), next_cap);
+            self.instance_capacity = next_cap;
+            self.instance_cursor = 0;
+        }
+        let stride = size_of::<ParticleDrawInstance>();
+        let byte_offset = u64::try_from(self.instance_cursor.saturating_mul(stride)).unwrap_or(0);
+        let byte_len = u64::try_from(particles.len().saturating_mul(stride)).unwrap_or(0);
+        ctx.queue().write_buffer(
+            &self.instance_buffer,
+            byte_offset,
+            bytemuck::cast_slice(particles),
+        );
+        self.instance_cursor = self.instance_cursor.saturating_add(particles.len());
+
         let (right, up) = extract_billboard_axes(camera_view);
         let uniforms = ParticleUniforms {
             view_proj: (camera_proj * camera_view).to_cols_array_2d(),
@@ -276,10 +301,29 @@ impl ParticlePass {
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &self.bind_group, &[uniform_offset]);
-        pass.set_vertex_buffer(0, self.instances.buffer().slice(..));
+        pass.set_vertex_buffer(
+            0,
+            self.instance_buffer
+                .slice(byte_offset..byte_offset + byte_len),
+        );
         pass.draw(0..6, 0..count);
         Ok(())
     }
+}
+
+fn create_particle_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    let byte_size = u64::try_from(
+        capacity
+            .max(1)
+            .saturating_mul(size_of::<ParticleDrawInstance>()),
+    )
+    .unwrap_or(8192);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mani_particle_3d_instances"),
+        size: byte_size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 fn create_particle_bind_group(

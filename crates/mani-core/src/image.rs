@@ -1,7 +1,32 @@
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::color::{linear_to_srgb, srgb_to_linear};
 use crate::error::CoreError;
+
+const LINEAR_LUT_LEN: usize = 4096;
+const LINEAR_LUT_MAX_INDEX: f32 = (LINEAR_LUT_LEN - 1) as f32;
+
+static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = srgb_to_linear(i as f32 / 255.0);
+        i += 1;
+    }
+    table
+});
+
+static LINEAR_TO_SRGB_LUT: LazyLock<[u8; LINEAR_LUT_LEN]> = LazyLock::new(|| {
+    let mut table = [0u8; LINEAR_LUT_LEN];
+    let mut i = 0;
+    while i < LINEAR_LUT_LEN {
+        let linear = i as f32 / LINEAR_LUT_MAX_INDEX;
+        table[i] = unit_f32_to_u8(linear_to_srgb(linear));
+        i += 1;
+    }
+    table
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ColorSpace {
@@ -93,60 +118,104 @@ pub fn fit_dimensions(width: u32, height: u32, max_dim: u32) -> Result<(u32, u32
 
 /// Alpha-weighted 2x2 box downsample for mipmap generation.
 pub fn downsample_rgba(src: &ImageData, color_space: ColorSpace) -> Result<ImageData, CoreError> {
+    match color_space {
+        ColorSpace::Srgb => downsample_rgba_impl::<true>(src),
+        ColorSpace::Linear => downsample_rgba_impl::<false>(src),
+    }
+}
+
+fn downsample_rgba_impl<const IS_SRGB: bool>(src: &ImageData) -> Result<ImageData, CoreError> {
     let dst_w = (src.width / 2).max(1);
     let dst_h = (src.height / 2).max(1);
     let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
 
-    let decode = |v: u8| -> f32 {
-        let f = f32::from(v) / 255.0;
-        match color_space {
-            ColorSpace::Srgb => srgb_to_linear(f),
-            ColorSpace::Linear => f,
-        }
-    };
-    let encode = |v: f32| -> u8 {
-        let f = match color_space {
-            ColorSpace::Srgb => linear_to_srgb(v),
-            ColorSpace::Linear => v,
-        };
-        unit_f32_to_u8(f)
-    };
+    let srgb_to_lin: &[f32; 256] = &SRGB_TO_LINEAR_LUT;
+    let lin_to_srgb: &[u8; LINEAR_LUT_LEN] = &LINEAR_TO_SRGB_LUT;
+    let src_w = src.width as usize;
+    let src_h = src.height as usize;
+    let dst_w_usize = dst_w as usize;
+    let src_rgba = src.rgba.as_slice();
+    const INV_255: f32 = 1.0 / 255.0;
 
-    for y in 0..dst_h {
-        let sy0 = (y * 2).min(src.height - 1);
-        let sy1 = (sy0 + 1).min(src.height - 1);
-        for x in 0..dst_w {
-            let sx0 = (x * 2).min(src.width - 1);
-            let sx1 = (sx0 + 1).min(src.width - 1);
+    for y in 0..dst_h as usize {
+        let sy0 = (y * 2).min(src_h - 1);
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let row0 = sy0 * src_w;
+        let row1 = sy1 * src_w;
+        let dst_row = y * dst_w_usize;
 
-            let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
-            let mut sum_rgb = [0.0f32; 3];
+        for x in 0..dst_w_usize {
+            let sx0 = (x * 2).min(src_w - 1);
+            let sx1 = (sx0 + 1).min(src_w - 1);
+
+            let offsets = [
+                (row0 + sx0) * 4,
+                (row0 + sx1) * 4,
+                (row1 + sx0) * 4,
+                (row1 + sx1) * 4,
+            ];
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
             let mut sum_a = 0.0f32;
             let mut weight = 0.0f32;
 
-            for (sx, sy) in coords {
-                let idx = ((sy * src.width + sx) as usize) * 4;
-                let a = f32::from(src.rgba[idx + 3]) / 255.0;
+            for idx in offsets {
+                let a_u8 = src_rgba[idx + 3];
+                if a_u8 == 0 {
+                    continue;
+                }
+                let a = f32::from(a_u8) * INV_255;
                 sum_a += a;
-                if a > 0.0 {
-                    sum_rgb[0] += decode(src.rgba[idx]) * a;
-                    sum_rgb[1] += decode(src.rgba[idx + 1]) * a;
-                    sum_rgb[2] += decode(src.rgba[idx + 2]) * a;
-                    weight += a;
+                weight += a;
+                if IS_SRGB {
+                    sum_r += srgb_to_lin[usize::from(src_rgba[idx])] * a;
+                    sum_g += srgb_to_lin[usize::from(src_rgba[idx + 1])] * a;
+                    sum_b += srgb_to_lin[usize::from(src_rgba[idx + 2])] * a;
+                } else {
+                    sum_r += f32::from(src_rgba[idx]) * INV_255 * a;
+                    sum_g += f32::from(src_rgba[idx + 1]) * INV_255 * a;
+                    sum_b += f32::from(src_rgba[idx + 2]) * INV_255 * a;
                 }
             }
 
-            let out = ((y * dst_w + x) as usize) * 4;
+            let out = (dst_row + x) * 4;
             if weight > 1e-6 {
-                dst[out] = encode(sum_rgb[0] / weight);
-                dst[out + 1] = encode(sum_rgb[1] / weight);
-                dst[out + 2] = encode(sum_rgb[2] / weight);
+                let inv_weight = 1.0 / weight;
+                let r = sum_r * inv_weight;
+                let g = sum_g * inv_weight;
+                let b = sum_b * inv_weight;
+                if IS_SRGB {
+                    dst[out] = encode_srgb_lut(r, lin_to_srgb);
+                    dst[out + 1] = encode_srgb_lut(g, lin_to_srgb);
+                    dst[out + 2] = encode_srgb_lut(b, lin_to_srgb);
+                } else {
+                    dst[out] = unit_f32_to_u8(r);
+                    dst[out + 1] = unit_f32_to_u8(g);
+                    dst[out + 2] = unit_f32_to_u8(b);
+                }
             }
             dst[out + 3] = unit_f32_to_u8(sum_a * 0.25);
         }
     }
 
     ImageData::from_rgba(dst_w, dst_h, dst)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "index is clamped to [0, LINEAR_LUT_LEN - 1]"
+)]
+fn encode_srgb_lut(linear: f32, lut: &[u8; LINEAR_LUT_LEN]) -> u8 {
+    let clamped = linear.clamp(0.0, 1.0);
+    // Use the exact linear toe below the sRGB threshold where the 4096-entry grid is coarsest.
+    if clamped <= 0.003_130_8 {
+        return unit_f32_to_u8(clamped * 12.92);
+    }
+    let idx = (clamped * LINEAR_LUT_MAX_INDEX + 0.5) as usize;
+    lut[idx.min(LINEAR_LUT_LEN - 1)]
 }
 
 #[inline]
@@ -188,6 +257,24 @@ mod tests {
         assert_eq!((mip.width, mip.height), (1, 1));
         assert!((i16::from(mip.rgba[0]) - 188).abs() <= 2);
         assert_eq!(mip.rgba[3], 255);
+    }
+
+    #[test]
+    fn downsample_srgb_lut_matches_reference_within_one_lsb() {
+        for v in (0u8..=255).step_by(5) {
+            let src = ImageData::from_rgba(
+                2,
+                2,
+                vec![v, v, v, 255, v, v, v, 255, v, v, v, 255, v, v, v, 255],
+            )
+            .unwrap();
+            let mip = downsample_rgba(&src, ColorSpace::Srgb).unwrap();
+            assert!(
+                (i16::from(mip.rgba[0]) - i16::from(v)).abs() <= 1,
+                "v={v}, got={}",
+                mip.rgba[0]
+            );
+        }
     }
 
     #[test]

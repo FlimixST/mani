@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -48,6 +49,13 @@ impl Default for SkyBakeParams {
     }
 }
 
+#[derive(Debug)]
+struct SharedBrdfLut {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    size: u32,
+}
+
 /// Baked image-based lighting textures ready to bind in PBR and skybox passes.
 #[derive(Debug)]
 pub struct IblEnv {
@@ -57,8 +65,7 @@ pub struct IblEnv {
     irradiance_view: wgpu::TextureView,
     _prefilter_tex: wgpu::Texture,
     prefilter_view: wgpu::TextureView,
-    _brdf_lut_tex: wgpu::Texture,
-    brdf_lut_view: wgpu::TextureView,
+    brdf_lut: Arc<SharedBrdfLut>,
     prefilter_mip_count: u32,
 }
 
@@ -80,7 +87,7 @@ impl IblEnv {
 
     #[inline]
     pub fn brdf_lut_view(&self) -> &wgpu::TextureView {
-        &self.brdf_lut_view
+        &self.brdf_lut.view
     }
 
     #[inline]
@@ -116,10 +123,10 @@ struct FaceUniforms {
 
 const _: () = assert!(size_of::<FaceUniforms>() == 32);
 
-/// Reusable IBL baker that holds only baking pipelines and layouts (zero duplicated textures).
-///
-/// Bakes environment cubemap, diffuse irradiance, specular prefilter mips, and BRDF LUT
-/// in a single `CommandEncoder` and a single `queue.submit()`.
+const DEFAULT_PREFILTER_MIP_COUNT: u32 = 5;
+
+/// Reusable IBL baker that caches baking pipelines, constant convolution uniforms,
+/// and a shared BRDF LUT across all baked environments.
 #[derive(Debug)]
 pub struct IblBaker {
     sky_bgl: wgpu::BindGroupLayout,
@@ -130,6 +137,9 @@ pub struct IblBaker {
     irradiance_pipeline: wgpu::RenderPipeline,
     prefilter_pipeline: wgpu::RenderPipeline,
     brdf_lut_pipeline: wgpu::RenderPipeline,
+    cached_face_buf: wgpu::Buffer,
+    cached_face_stride: u64,
+    cached_brdf_lut: Arc<SharedBrdfLut>,
 }
 
 impl IblBaker {
@@ -223,11 +233,11 @@ impl IblBaker {
             ],
         });
 
-        let (sky_mod, _) = registry.create_wgpu_module(device, shaders.ibl_sky, &[])?;
-        let (equirect_mod, _) = registry.create_wgpu_module(device, shaders.ibl_equirect, &[])?;
-        let (irr_mod, _) = registry.create_wgpu_module(device, shaders.ibl_irradiance, &[])?;
-        let (pre_mod, _) = registry.create_wgpu_module(device, shaders.ibl_prefilter, &[])?;
-        let (lut_mod, _) = registry.create_wgpu_module(device, shaders.ibl_brdf_lut, &[])?;
+        let sky_mod = registry.get_or_create_wgpu_module(device, shaders.ibl_sky, &[])?;
+        let equirect_mod = registry.get_or_create_wgpu_module(device, shaders.ibl_equirect, &[])?;
+        let irr_mod = registry.get_or_create_wgpu_module(device, shaders.ibl_irradiance, &[])?;
+        let pre_mod = registry.get_or_create_wgpu_module(device, shaders.ibl_prefilter, &[])?;
+        let lut_mod = registry.get_or_create_wgpu_module(device, shaders.ibl_brdf_lut, &[])?;
 
         let sky_pipeline = build_fullscreen_bake_pipeline(
             device,
@@ -270,6 +280,19 @@ impl IblBaker {
             wgpu::TextureFormat::Rg16Float,
         );
 
+        let align = u64::from(ctx.limits().min_uniform_buffer_offset_alignment).max(256);
+        let cached_face_stride = align_up(
+            u64::try_from(size_of::<FaceUniforms>()).unwrap_or(32),
+            align,
+        );
+        let cached_face_buf =
+            upload_convolve_uniforms(ctx, DEFAULT_PREFILTER_MIP_COUNT, cached_face_stride);
+        let cached_brdf_lut = Arc::new(bake_brdf_lut(
+            ctx,
+            &brdf_lut_pipeline,
+            DEFAULT_EQUIRECT_BRDF_LUT_SIZE,
+        ));
+
         Ok(Self {
             sky_bgl,
             equirect_bgl,
@@ -279,6 +302,9 @@ impl IblBaker {
             irradiance_pipeline,
             prefilter_pipeline,
             brdf_lut_pipeline,
+            cached_face_buf,
+            cached_face_stride,
+            cached_brdf_lut,
         })
     }
 
@@ -300,7 +326,7 @@ impl IblBaker {
         ctx: &GpuContext,
         bytes: &[u8],
     ) -> Result<IblEnv, RenderError> {
-        let (width, height, rgba16f_bytes) = decode_hdr_to_rgba16f(bytes)?;
+        let (width, height, rgba16f) = decode_hdr_to_rgba16f(bytes)?;
 
         let device = ctx.device();
         let equirect_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -327,7 +353,7 @@ impl IblBaker {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba16f_bytes,
+            bytemuck::cast_slice(&rgba16f),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
@@ -341,13 +367,8 @@ impl IblBaker {
         );
         let equirect_view = equirect_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let align = u64::from(ctx.limits().min_uniform_buffer_offset_alignment).max(256);
-        let face_stride = align_up(
-            u64::try_from(size_of::<FaceUniforms>()).unwrap_or(32),
-            align,
-        );
-        let prefilter_mip_count = (DEFAULT_EQUIRECT_PREFILTER_SIZE.ilog2() + 1).min(5);
-        let face_buf = upload_convolve_uniforms(ctx, prefilter_mip_count, face_stride);
+        let face_stride = self.cached_face_stride;
+        let face_buf = &self.cached_face_buf;
         let sampler = ctx.sampler(SamplerKey::LINEAR_CLAMP);
         let equirect_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mani_ibl_equirect_bg"),
@@ -356,7 +377,7 @@ impl IblBaker {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &face_buf,
+                        buffer: face_buf,
                         offset: 0,
                         size: std::num::NonZeroU64::new(
                             u64::try_from(size_of::<FaceUniforms>()).unwrap_or(32),
@@ -380,7 +401,7 @@ impl IblBaker {
             DEFAULT_EQUIRECT_IRRADIANCE_SIZE,
             DEFAULT_EQUIRECT_PREFILTER_SIZE,
             DEFAULT_EQUIRECT_BRDF_LUT_SIZE,
-            &face_buf,
+            face_buf,
             face_stride,
             |encoder, env_tex| {
                 for face in 0..CUBEMAP_FACES {
@@ -435,11 +456,10 @@ impl IblBaker {
             }],
         });
 
-        let face_stride = align_up(
-            u64::try_from(size_of::<FaceUniforms>()).unwrap_or(32),
-            align,
-        );
-        let face_buf = upload_convolve_uniforms(ctx, prefilter_mip_count, face_stride);
+        let face_stride = self.cached_face_stride;
+        let custom_face_buf = (prefilter_mip_count != DEFAULT_PREFILTER_MIP_COUNT)
+            .then(|| upload_convolve_uniforms(ctx, prefilter_mip_count, face_stride));
+        let face_buf = custom_face_buf.as_ref().unwrap_or(&self.cached_face_buf);
 
         self.bake_ibl_from_env_pass(
             ctx,
@@ -447,7 +467,7 @@ impl IblBaker {
             params.irradiance_size,
             params.prefilter_size,
             params.brdf_lut_size,
-            &face_buf,
+            face_buf,
             face_stride,
             |encoder, env_tex| {
                 for face in 0..CUBEMAP_FACES {
@@ -499,21 +519,15 @@ impl IblBaker {
             dimension: Some(wgpu::TextureViewDimension::Cube),
             ..Default::default()
         });
-        let brdf_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mani_ibl_brdf_lut"),
-            size: wgpu::Extent3d {
-                width: brdf_lut_size,
-                height: brdf_lut_size,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        let custom_brdf = (brdf_lut_size != self.cached_brdf_lut.size).then(|| {
+            let tex = create_brdf_lut_texture(device, brdf_lut_size);
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            Arc::new(SharedBrdfLut {
+                _tex: tex,
+                view,
+                size: brdf_lut_size,
+            })
         });
-        let brdf_lut_view = brdf_lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let sampler = ctx.sampler(SamplerKey::LINEAR_CLAMP);
         let convolve_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -572,7 +586,13 @@ impl IblBaker {
             }
         }
 
-        encode_fullscreen_pass(&mut encoder, &brdf_lut_view, &self.brdf_lut_pipeline, None);
+        let brdf_lut = match custom_brdf {
+            Some(lut) => {
+                encode_fullscreen_pass(&mut encoder, &lut.view, &self.brdf_lut_pipeline, None);
+                lut
+            }
+            None => Arc::clone(&self.cached_brdf_lut),
+        };
         ctx.queue().submit(std::iter::once(encoder.finish()));
 
         Ok(IblEnv {
@@ -582,14 +602,46 @@ impl IblBaker {
             irradiance_view,
             _prefilter_tex: prefilter_tex,
             prefilter_view,
-            _brdf_lut_tex: brdf_lut_tex,
-            brdf_lut_view,
+            brdf_lut,
             prefilter_mip_count,
         })
     }
 }
 
-fn decode_hdr_to_rgba16f(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), RenderError> {
+fn create_brdf_lut_texture(device: &wgpu::Device, size: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mani_ibl_brdf_lut"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn bake_brdf_lut(ctx: &GpuContext, pipeline: &wgpu::RenderPipeline, size: u32) -> SharedBrdfLut {
+    let device = ctx.device();
+    let tex = create_brdf_lut_texture(device, size);
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("mani_ibl_brdf_lut_encoder"),
+    });
+    encode_fullscreen_pass(&mut encoder, &view, pipeline, None);
+    ctx.queue().submit(std::iter::once(encoder.finish()));
+    SharedBrdfLut {
+        _tex: tex,
+        view,
+        size,
+    }
+}
+
+fn decode_hdr_to_rgba16f(bytes: &[u8]) -> Result<(u32, u32, Vec<u16>), RenderError> {
     let decoder = image::codecs::hdr::HdrDecoder::new(Cursor::new(bytes))
         .map_err(|err| RenderError::IblLoad(err.to_string()))?;
     let (width, height) = decoder.dimensions();
@@ -628,7 +680,7 @@ fn decode_hdr_to_rgba16f(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), RenderErro
         rgba16f.push(one_f16);
     }
 
-    Ok((width, height, bytemuck::cast_slice(&rgba16f).to_vec()))
+    Ok((width, height, rgba16f))
 }
 
 // Converts IEEE-754 f32 to binary16 while clamping non-finite values to zero so
@@ -888,7 +940,7 @@ mod tests {
 
         let (w, h, rgba16f) = decode_hdr_to_rgba16f(&hdr_bytes).unwrap();
         assert_eq!((w, h), (4, 2));
-        assert_eq!(rgba16f.len(), 4 * 2 * 8);
+        assert_eq!(rgba16f.len(), 4 * 2 * 4);
 
         let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
             return;

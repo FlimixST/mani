@@ -18,16 +18,40 @@ pub fn safe_normalize_quat(quat: Quat) -> Quat {
     }
 }
 
-/// Shortest-path spherical linear interpolation with safe normalization.
+/// Shortest-path spherical linear interpolation with NLERP fallback for small angles.
 #[inline]
 #[must_use]
 pub fn safe_slerp(from: Quat, to: Quat, weight: f32) -> Quat {
-    let a = safe_normalize_quat(from);
-    let mut b = safe_normalize_quat(to);
-    if a.dot(b) < 0.0 {
+    let t = weight.clamp(0.0, 1.0);
+    let a = ensure_unit_quat(from);
+    let mut b = ensure_unit_quat(to);
+    let mut dot = a.dot(b);
+    if dot < 0.0 {
         b = -b;
+        dot = -dot;
     }
-    safe_normalize_quat(a.slerp(b, weight.clamp(0.0, 1.0)))
+    if dot > 0.9995 {
+        let blended = Quat::from_xyzw(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t,
+            a.w + (b.w - a.w) * t,
+        );
+        return safe_normalize_quat(blended);
+    }
+    safe_normalize_quat(a.slerp(b, t))
+}
+
+#[inline]
+fn ensure_unit_quat(quat: Quat) -> Quat {
+    let len_sq = quat.length_squared();
+    if (len_sq - 1.0).abs() <= 1e-4 {
+        quat
+    } else if !len_sq.is_finite() || len_sq <= 1e-12 {
+        Quat::IDENTITY
+    } else {
+        quat / len_sq.sqrt()
+    }
 }
 
 /// Single bone in a format-agnostic skeleton hierarchy.
@@ -263,6 +287,26 @@ impl Pose {
         }
     }
 
+    /// Resets only bones with positive mask weight to rest pose.
+    pub(crate) fn reset_masked_to_rest(&mut self, skeleton: &Skeleton, mask: &[f32]) {
+        let count = skeleton.bone_count();
+        if self.local.len() != count {
+            self.local.resize(count, Transform::IDENTITY);
+            self.world.resize(count, Mat4::IDENTITY);
+            self.skin.resize(count, Mat4::IDENTITY);
+        }
+        let bones = skeleton.bones();
+        let masked_len = mask.len().min(count);
+        for i in 0..masked_len {
+            if mask[i] > 0.0 {
+                self.local[i] = bones[i].rest_local;
+            }
+        }
+        for i in masked_len..count {
+            self.local[i] = bones[i].rest_local;
+        }
+    }
+
     /// Computes world and skinning matrices in topological order without heap allocations.
     pub fn compute_matrices(&mut self, skeleton: &Skeleton) {
         let count = skeleton.bone_count();
@@ -379,10 +423,17 @@ impl Pose {
             let dst = &mut base.local[i];
 
             let delta_pos = (add.position - rest.position) * t;
-            let rest_rot = safe_normalize_quat(rest.rotation);
-            let add_rot = safe_normalize_quat(add.rotation);
-            let delta_rot = safe_normalize_quat(add_rot * rest_rot.conjugate());
-            let weighted_rot = safe_slerp(Quat::IDENTITY, delta_rot, t);
+            // Skeleton::new keeps rest.rotation unit-length.
+            let mut delta_rot = add.rotation * rest.rotation.conjugate();
+            if delta_rot.w < 0.0 {
+                delta_rot = -delta_rot;
+            }
+            let weighted_rot = safe_normalize_quat(Quat::from_xyzw(
+                delta_rot.x * t,
+                delta_rot.y * t,
+                delta_rot.z * t,
+                1.0 + (delta_rot.w - 1.0) * t,
+            ));
             let delta_scale = Vec3::ONE.lerp(safe_scale_ratio(add.scale, rest.scale), t);
 
             dst.position += delta_pos;
@@ -419,7 +470,7 @@ fn compute_matrices_slice(
     for &bone_id in topo_order {
         let index = bone_id as usize;
         let t = local[index];
-        let safe_rot = safe_normalize_quat(t.rotation);
+        let safe_rot = ensure_unit_quat(t.rotation);
         let local_mat = Mat4::from_scale_rotation_translation(t.scale, safe_rot, t.position);
 
         let world_mat = match bones[index].parent {
@@ -492,5 +543,24 @@ mod tests {
         assert!(child_pos.is_finite());
         assert!((child_pos - Vec3::new(1.0, 7.0, 3.0)).length() < 1e-5);
         assert_eq!(pose.skin_bytes().len(), 2 * size_of::<Mat4>());
+    }
+
+    #[test]
+    fn safe_slerp_preserves_uniform_angular_velocity_for_large_angles() {
+        let from = Quat::IDENTITY;
+        let to = Quat::from_rotation_y(120.0_f32.to_radians());
+        let quarter = safe_slerp(from, to, 0.25);
+        let expected = Quat::from_rotation_y(30.0_f32.to_radians());
+        assert!(quarter.angle_between(expected) < 1e-4);
+
+        // Opposite-hemisphere input still takes shortest path.
+        let neg_quarter = safe_slerp(from, -to, 0.25);
+        assert!(neg_quarter.angle_between(expected) < 1e-4);
+
+        // Small-angle NLERP path remains accurate and unit-length.
+        let tiny = Quat::from_rotation_y(0.5_f32.to_radians());
+        let half_tiny = safe_slerp(from, tiny, 0.5);
+        let expected_tiny = Quat::from_rotation_y(0.25_f32.to_radians());
+        assert!(half_tiny.angle_between(expected_tiny) < 1e-5);
     }
 }

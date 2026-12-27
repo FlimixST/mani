@@ -12,7 +12,7 @@ pub use buffer::{DynamicBuffer, FrameUniformRing, align_up};
 pub use device::{GpuConfig, GpuContext};
 pub use error::GpuError;
 pub use pipeline_cache::{BlendMode, PipelineCache, RenderPipelineKey};
-pub use surface::{SurfaceConfig, SurfaceTarget};
+pub use surface::{SurfaceConfig, SurfaceFrame, SurfaceTarget};
 pub use target::{MsaaSamples, RenderTarget, RenderTargetDesc};
 pub use texture::{GpuTexture, SamplerKey, TextureId};
 pub use texture_cache::{TextureCache, TextureCacheKey};

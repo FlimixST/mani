@@ -29,6 +29,7 @@ gltf = { version = "1", features = ["KHR_materials_unlit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga", "hdr"] }
 kira = "0.10"
 log = "0.4"
+mmd-anim-physics-bullet = { version = "0.5.9", default-features = false, features = ["native"] }
 naga = { version = "24", features = ["wgsl-in"] }
 parley = "0.14"
 pollster = "0.4"
@@ -36,6 +37,7 @@ rapier3d = "0.23"
 raw-window-handle = "0.6"
 resvg = "0.45"
 rmmd = { git = "https://github.com/FlimixST/rmmd.git" }
+rustc-hash = "2"
 swash = "0.2"
 thiserror = "2"
 wgpu = "24"
@@ -68,3 +70,10 @@ expect_used = "warn"
 cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 2

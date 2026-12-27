@@ -27,6 +27,12 @@ pub enum PhysicsError {
     #[error("invalid scale: all components must be finite and positive")]
     InvalidScale,
 
+    #[error("invalid physics parameter '{name}': {reason}")]
+    InvalidParameter {
+        name: &'static str,
+        reason: &'static str,
+    },
+
     #[error("body pool error: {0}")]
     Pool(#[from] mani_core::CoreError),
 }

@@ -8,7 +8,7 @@ pub use error::PhysicsError;
 pub use types::{
     BodyDesc, BodyEntry, BodyHandle, BodyType, ColliderShape, CollisionEvent, CollisionEventKind,
     CollisionGroups, FixedJointDesc, GenericJointDesc, JointAxis, JointAxisMask, JointEntry,
-    JointHandle, JointLimits, JointMotor, QueryFilter, RaycastHit, RevoluteJointDesc, ShapecastHit,
-    SphericalJointDesc,
+    JointHandle, JointLimits, JointMotor, JointMotorModel, QueryFilter, RaycastHit,
+    RevoluteJointDesc, ShapecastHit, SphericalJointDesc,
 };
 pub use world::PhysicsWorld;

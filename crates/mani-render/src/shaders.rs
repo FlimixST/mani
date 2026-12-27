@@ -86,6 +86,8 @@ struct FrameUniforms {
     cascade_splits: vec4<f32>,
     cascade_view_proj: array<mat4x4<f32>, 3>,
     cluster_counts: vec4<u32>,
+    cascade_texel_world: vec4<f32>,
+    cluster_params: vec4<f32>,
 };
 
 struct GpuLight {
@@ -120,12 +122,44 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 }
 
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
 }
 
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     let max_f = max(vec3<f32>(1.0 - roughness), f0);
-    return f0 + (max_f - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (max_f - f0) * (x2 * x2 * x);
+}
+
+fn eval_direct_pbr_precomputed(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    n_dot_l: f32,
+    n_dot_v: f32,
+    g1_v: f32,
+    a2: f32,
+    k_direct: f32,
+    f0: vec3<f32>,
+    diffuse_base: vec3<f32>,
+    radiance: vec3<f32>,
+) -> vec3<f32> {
+    let h = normalize(v + l);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let h_dot_v = max(dot(h, v), 0.0);
+
+    let ndf_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    let ndf = a2 / max(PI * ndf_denom * ndf_denom, 1e-6);
+    let g1_l = n_dot_l / max(n_dot_l * (1.0 - k_direct) + k_direct, 1e-6);
+    let geom = g1_v * g1_l;
+    let fresnel = fresnel_schlick(h_dot_v, f0);
+
+    let spec = (ndf * geom * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-5);
+    let diffuse = (vec3<f32>(1.0) - fresnel) * diffuse_base;
+    return (diffuse + spec) * radiance * n_dot_l;
 }
 
 fn eval_direct_pbr(
@@ -142,36 +176,27 @@ fn eval_direct_pbr(
         return vec3<f32>(0.0);
     }
     let n_dot_v = max(dot(n, v), 1e-4);
-    let h = normalize(v + l);
-    let n_dot_h = max(dot(n, h), 0.0);
-    let h_dot_v = max(dot(h, v), 0.0);
-
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let r = roughness + 1.0;
+    let k_direct = (r * r) * 0.125;
+    let g1_v = n_dot_v / max(n_dot_v * (1.0 - k_direct) + k_direct, 1e-6);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let ndf = distribution_ggx(n_dot_h, roughness);
-    let geom = geometry_smith(n_dot_v, n_dot_l, roughness);
-    let fresnel = fresnel_schlick(h_dot_v, f0);
-
-    let spec = (ndf * geom * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-5);
-    let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
-    let diffuse = kd * albedo / PI;
-    return (diffuse + spec) * radiance * n_dot_l;
+    let diffuse_base = albedo * ((1.0 - metallic) / PI);
+    return eval_direct_pbr_precomputed(
+        n, v, l, n_dot_l, n_dot_v, g1_v, a2, k_direct, f0, diffuse_base, radiance,
+    );
 }
 
 fn cluster_index_from_frag(
     frag_xy: vec2<f32>,
     view_depth: f32,
-    camera_params: vec4<f32>,
+    cluster_params: vec4<f32>,
 ) -> u32 {
-    let near = max(camera_params.x, 1e-4);
-    let far = max(camera_params.y, near + 1e-3);
-    let width = max(camera_params.z, 1.0);
-    let height = max(camera_params.w, 1.0);
-
-    let cx = u32(clamp(frag_xy.x / width * f32(CLUSTER_X), 0.0, f32(CLUSTER_X - 1u)));
-    let cy = u32(clamp(frag_xy.y / height * f32(CLUSTER_Y), 0.0, f32(CLUSTER_Y - 1u)));
-    let log_ratio = log(far / near);
-    let z_norm = log(max(view_depth, near) / near) / max(log_ratio, 1e-5);
-    let cz = u32(clamp(z_norm * f32(CLUSTER_Z), 0.0, f32(CLUSTER_Z - 1u)));
+    let cx = u32(clamp(frag_xy.x * cluster_params.z, 0.0, f32(CLUSTER_X - 1u)));
+    let cy = u32(clamp(frag_xy.y * cluster_params.w, 0.0, f32(CLUSTER_Y - 1u)));
+    let z_slice = log2(max(view_depth, 1e-4)) * cluster_params.x + cluster_params.y;
+    let cz = u32(clamp(z_slice, 0.0, f32(CLUSTER_Z - 1u)));
     return (cz * CLUSTER_Y + cy) * CLUSTER_X + cx;
 }
 "#;
@@ -229,7 +254,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     let normal_mat = mat3x3<f32>(inst.normal_0.xyz, inst.normal_1.xyz, inst.normal_2.xyz);
 
     let world = model * vec4<f32>(v.position, 1.0);
-    let view_pos = frame.view * world;
+    let view_row2 = vec4<f32>(frame.view[0].z, frame.view[1].z, frame.view[2].z, frame.view[3].z);
 
     var out: VertexOut;
     out.clip_pos = frame.view_proj * world;
@@ -237,7 +262,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     out.world_normal = normalize(normal_mat * v.normal);
     out.uv = v.uv;
     out.world_tangent = vec4<f32>(normalize(normal_mat * v.tangent.xyz), v.tangent.w);
-    out.view_depth = -view_pos.z;
+    out.view_depth = -dot(view_row2, world);
     return out;
 }
 
@@ -248,17 +273,16 @@ fn sample_csm_shadow(
     view_depth: f32,
 ) -> f32 {
     var cascade_idx: i32 = 2;
+    var texel_world: f32 = frame.cascade_texel_world.z;
     if (view_depth < frame.cascade_splits.x) {
         cascade_idx = 0;
+        texel_world = frame.cascade_texel_world.x;
     } else if (view_depth < frame.cascade_splits.y) {
         cascade_idx = 1;
+        texel_world = frame.cascade_texel_world.y;
     }
 
-    let tex_size = vec2<f32>(textureDimensions(shadow_map));
     let cascade_vp = frame.cascade_view_proj[cascade_idx];
-    // Orthographic cascade row 0 has Euclidean length 1 / radius.
-    let inv_radius = max(length(vec3<f32>(cascade_vp[0].x, cascade_vp[1].x, cascade_vp[2].x)), 1e-6);
-    let texel_world = 2.0 / (inv_radius * max(tex_size.x, 1.0));
     let ndotl = clamp(dot(geo_normal, sun_dir), 0.0, 1.0);
     let biased_pos = world_pos + geo_normal * (texel_world * mix(1.5, 0.5, ndotl));
 
@@ -271,38 +295,68 @@ fn sample_csm_shadow(
         return 1.0;
     }
 
-    let texel = vec2<f32>(1.0) / max(tex_size, vec2<f32>(1.0));
-    var visibility = 0.0;
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let offset = vec2<f32>(f32(dx), f32(dy)) * texel;
-            visibility = visibility + textureSampleCompareLevel(
-                shadow_map,
-                shadow_sampler,
-                uv + offset,
-                cascade_idx,
-                depth,
-            );
+    let texel = frame.cascade_texel_world.w;
+    if (cascade_idx == 0) {
+        var visibility = 0.0;
+        for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+            for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+                let offset = vec2<f32>(f32(dx), f32(dy)) * texel;
+                visibility = visibility + textureSampleCompareLevel(
+                    shadow_map,
+                    shadow_sampler,
+                    uv + offset,
+                    0,
+                    depth,
+                );
+            }
         }
+        return visibility * (1.0 / 9.0);
     }
-    return visibility / 9.0;
+
+    let half_texel = texel * 0.5;
+    var visibility = textureSampleCompareLevel(
+        shadow_map,
+        shadow_sampler,
+        uv + vec2<f32>(-half_texel, -half_texel),
+        cascade_idx,
+        depth,
+    );
+    visibility = visibility + textureSampleCompareLevel(
+        shadow_map,
+        shadow_sampler,
+        uv + vec2<f32>(half_texel, -half_texel),
+        cascade_idx,
+        depth,
+    );
+    visibility = visibility + textureSampleCompareLevel(
+        shadow_map,
+        shadow_sampler,
+        uv + vec2<f32>(-half_texel, half_texel),
+        cascade_idx,
+        depth,
+    );
+    visibility = visibility + textureSampleCompareLevel(
+        shadow_map,
+        shadow_sampler,
+        uv + vec2<f32>(half_texel, half_texel),
+        cascade_idx,
+        depth,
+    );
+    return visibility * 0.25;
 }
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-    let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-    let mr_sample = textureSample(mr_tex, mat_sampler, in.uv);
-    let emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-
     let flags = material.texture_flags.x;
     var base = material.base_color;
     if ((flags & 1u) != 0u) {
-        base = base * albedo_sample;
+        base = base * textureSample(albedo_tex, mat_sampler, in.uv);
     }
+    // #ifdef ALPHA_TEST
     if (material.emissive_alpha.w > 0.0 && base.a < material.emissive_alpha.w) {
         discard;
     }
+    // #endif
 
     var geo_n = normalize(in.world_normal);
     if (!front_facing) {
@@ -310,6 +364,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     }
     var n = geo_n;
     if ((flags & 2u) != 0u) {
+        let normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
         let t = normalize(in.world_tangent.xyz);
         let b = cross(n, t) * in.world_tangent.w;
         let map_n = normal_sample.xyz * 2.0 - vec3<f32>(1.0);
@@ -320,39 +375,65 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     var metallic = clamp(material.mr_params.x, 0.0, 1.0);
     var roughness = clamp(material.mr_params.y, 0.04, 1.0);
     if ((flags & 4u) != 0u) {
+        let mr_sample = textureSample(mr_tex, mat_sampler, in.uv);
         roughness = clamp(roughness * mr_sample.g, 0.04, 1.0);
         metallic = clamp(metallic * mr_sample.b, 0.0, 1.0);
     }
 
     var emissive = material.emissive_alpha.xyz;
     if ((flags & 8u) != 0u) {
-        emissive = emissive * emissive_sample.rgb;
+        emissive = emissive * textureSample(emissive_tex, mat_sampler, in.uv).rgb;
     }
 
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
-    let sun_dir = normalize(frame.sun_dir_intensity.xyz);
-    let shadow = sample_csm_shadow(in.world_pos, geo_n, sun_dir, in.view_depth);
-    let sun_radiance = frame.sun_color.rgb * frame.sun_dir_intensity.w * shadow;
-    var lo = eval_direct_pbr(n, v, sun_dir, base.rgb, metallic, roughness, sun_radiance);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let r_k = roughness + 1.0;
+    let k_direct = (r_k * r_k) * 0.125;
+    let g1_v = n_dot_v / max(n_dot_v * (1.0 - k_direct) + k_direct, 1e-6);
+    let diffuse_base = base.rgb * ((1.0 - metallic) / PI);
+
+    let sun_dir = frame.sun_dir_intensity.xyz;
+    let sun_n_dot_l = dot(n, sun_dir);
+    var lo = vec3<f32>(0.0);
+    if (sun_n_dot_l > 0.0 && frame.sun_dir_intensity.w > 0.0) {
+        var shadow = 1.0;
+        if (in.view_depth < frame.cascade_splits.z) {
+            shadow = sample_csm_shadow(in.world_pos, geo_n, sun_dir, in.view_depth);
+        }
+        let sun_radiance = frame.sun_color.rgb * frame.sun_dir_intensity.w * shadow;
+        lo = eval_direct_pbr_precomputed(
+            n, v, sun_dir, sun_n_dot_l, n_dot_v, g1_v, a2, k_direct, f0, diffuse_base, sun_radiance,
+        );
+    }
 
     if (frame.cluster_counts.w > 0u) {
-        let cluster_idx = cluster_index_from_frag(in.clip_pos.xy, in.view_depth, frame.camera_params);
+        let cluster_idx = cluster_index_from_frag(in.clip_pos.xy, in.view_depth, frame.cluster_params);
         let count = min(cluster_counts[cluster_idx], MAX_LIGHTS_PER_CLUSTER);
         let base_offset = cluster_idx * MAX_LIGHTS_PER_CLUSTER;
         for (var i: u32 = 0u; i < count; i = i + 1u) {
             let light_idx = cluster_indices[base_offset + i];
             let light = lights[light_idx];
             let to_light = light.position_type.xyz - in.world_pos;
-            let dist = length(to_light);
+            let dist_sq = dot(to_light, to_light);
             let range = max(light.direction_range.w, 0.01);
-            if (dist >= range) {
+            let range_sq = range * range;
+            if (dist_sq >= range_sq) {
                 continue;
             }
+            let dist = sqrt(dist_sq);
             let l = to_light / max(dist, 1e-4);
-            let atten_ratio = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
-            var atten = (atten_ratio * atten_ratio) / (dist * dist + 1.0);
+            let n_dot_l = dot(n, l);
+            if (n_dot_l <= 0.0) {
+                continue;
+            }
+            let ratio_sq = dist_sq / range_sq;
+            let atten_ratio = clamp(1.0 - ratio_sq * ratio_sq, 0.0, 1.0);
+            var atten = (atten_ratio * atten_ratio) / (dist_sq + 1.0);
             if (light.position_type.w > 0.5) {
-                let cos_theta = dot(-l, normalize(light.direction_range.xyz));
+                let cos_theta = dot(-l, light.direction_range.xyz);
                 let spot = clamp(
                     (cos_theta - light.spot_angles.y) / max(light.spot_angles.x - light.spot_angles.y, 1e-4),
                     0.0,
@@ -361,12 +442,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 atten = atten * spot * spot;
             }
             let radiance = light.color_intensity.rgb * light.color_intensity.w * atten;
-            lo = lo + eval_direct_pbr(n, v, l, base.rgb, metallic, roughness, radiance);
+            lo = lo + eval_direct_pbr_precomputed(
+                n, v, l, n_dot_l, n_dot_v, g1_v, a2, k_direct, f0, diffuse_base, radiance,
+            );
         }
     }
 
-    let n_dot_v = max(dot(n, v), 1e-4);
-    let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
     let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
     let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
     let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, n, 0.0).rgb;
@@ -447,53 +528,76 @@ fn sphere_intersects_aabb(center: vec3<f32>, radius: f32, aabb_min: vec3<f32>, a
     return dot(delta, delta) <= radius * radius;
 }
 
+var<workgroup> shared_lights: array<vec4<f32>, 64>;
+
 @compute @workgroup_size(4, 4, 4)
-fn cs_cull_lights(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= CLUSTER_X || gid.y >= CLUSTER_Y || gid.z >= CLUSTER_Z) {
-        return;
-    }
-
+fn cs_cull_lights(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+) {
+    let in_bounds = gid.x < CLUSTER_X && gid.y < CLUSTER_Y && gid.z < CLUSTER_Z;
     let cluster_idx = (gid.z * CLUSTER_Y + gid.y) * CLUSTER_X + gid.x;
-    let near = max(cull.screen_near_far.z, 1e-4);
-    let far = max(cull.screen_near_far.w, near + 1e-3);
 
-    let tile_min_uv = vec2<f32>(f32(gid.x) / f32(CLUSTER_X), f32(gid.y) / f32(CLUSTER_Y));
-    let tile_max_uv = vec2<f32>(f32(gid.x + 1u) / f32(CLUSTER_X), f32(gid.y + 1u) / f32(CLUSTER_Y));
+    var aabb_min = vec3<f32>(0.0);
+    var aabb_max = vec3<f32>(0.0);
+    if (in_bounds) {
+        let near = max(cull.screen_near_far.z, 1e-4);
+        let far = max(cull.screen_near_far.w, near + 1e-3);
 
-    let ndc_min = vec2<f32>(tile_min_uv.x * 2.0 - 1.0, 1.0 - tile_max_uv.y * 2.0);
-    let ndc_max = vec2<f32>(tile_max_uv.x * 2.0 - 1.0, 1.0 - tile_min_uv.y * 2.0);
+        let tile_min_uv = vec2<f32>(f32(gid.x) / f32(CLUSTER_X), f32(gid.y) / f32(CLUSTER_Y));
+        let tile_max_uv = vec2<f32>(f32(gid.x + 1u) / f32(CLUSTER_X), f32(gid.y + 1u) / f32(CLUSTER_Y));
 
-    let ray_min = unproject_view(ndc_min);
-    let ray_max = unproject_view(ndc_max);
+        let ndc_min = vec2<f32>(tile_min_uv.x * 2.0 - 1.0, 1.0 - tile_max_uv.y * 2.0);
+        let ndc_max = vec2<f32>(tile_max_uv.x * 2.0 - 1.0, 1.0 - tile_min_uv.y * 2.0);
 
-    let z_near = -near * pow(far / near, f32(gid.z) / f32(CLUSTER_Z));
-    let z_far = -near * pow(far / near, f32(gid.z + 1u) / f32(CLUSTER_Z));
+        let ray_min = unproject_view(ndc_min);
+        let ray_max = unproject_view(ndc_max);
 
-    let p0 = intersect_ray_z_plane(ray_min, z_near);
-    let p1 = intersect_ray_z_plane(ray_min, z_far);
-    let p2 = intersect_ray_z_plane(ray_max, z_near);
-    let p3 = intersect_ray_z_plane(ray_max, z_far);
+        let z_near = -near * pow(far / near, f32(gid.z) / f32(CLUSTER_Z));
+        let z_far = -near * pow(far / near, f32(gid.z + 1u) / f32(CLUSTER_Z));
 
-    let aabb_min = min(min(p0, p1), min(p2, p3));
-    let aabb_max = max(max(p0, p1), max(p2, p3));
+        let p0 = intersect_ray_z_plane(ray_min, z_near);
+        let p1 = intersect_ray_z_plane(ray_min, z_far);
+        let p2 = intersect_ray_z_plane(ray_max, z_near);
+        let p3 = intersect_ray_z_plane(ray_max, z_far);
+
+        aabb_min = min(min(p0, p1), min(p2, p3));
+        aabb_max = max(max(p0, p1), max(p2, p3));
+    }
 
     let light_total = cull.counts.w;
     let base_offset = cluster_idx * MAX_LIGHTS_PER_CLUSTER;
     var visible_count: u32 = 0u;
 
-    for (var i: u32 = 0u; i < light_total; i = i + 1u) {
-        if (visible_count >= MAX_LIGHTS_PER_CLUSTER) {
-            break;
+    for (var batch_start: u32 = 0u; batch_start < light_total; batch_start = batch_start + 64u) {
+        let load_idx = batch_start + local_idx;
+        if (load_idx < light_total) {
+            let light = lights[load_idx];
+            let view_pos = (cull.view * vec4<f32>(light.position_type.xyz, 1.0)).xyz;
+            let radius = max(light.direction_range.w, 0.01);
+            shared_lights[local_idx] = vec4<f32>(view_pos, radius);
         }
-        let light = lights[i];
-        let view_pos = (cull.view * vec4<f32>(light.position_type.xyz, 1.0)).xyz;
-        let radius = max(light.direction_range.w, 0.01);
-        if (sphere_intersects_aabb(view_pos, radius, aabb_min, aabb_max)) {
-            cluster_indices[base_offset + visible_count] = i;
-            visible_count = visible_count + 1u;
+        workgroupBarrier();
+
+        let batch_count = min(64u, light_total - batch_start);
+        if (in_bounds && visible_count < MAX_LIGHTS_PER_CLUSTER) {
+            for (var j: u32 = 0u; j < batch_count; j = j + 1u) {
+                let sl = shared_lights[j];
+                if (sphere_intersects_aabb(sl.xyz, sl.w, aabb_min, aabb_max)) {
+                    cluster_indices[base_offset + visible_count] = batch_start + j;
+                    visible_count = visible_count + 1u;
+                    if (visible_count >= MAX_LIGHTS_PER_CLUSTER) {
+                        break;
+                    }
+                }
+            }
         }
+        workgroupBarrier();
     }
-    cluster_counts[cluster_idx] = visible_count;
+
+    if (in_bounds) {
+        cluster_counts[cluster_idx] = visible_count;
+    }
 }
 "#;
 
@@ -1079,15 +1183,33 @@ struct DofUniforms {
 @group(0) @binding(2) var input_sampler: sampler;
 @group(0) @binding(3) var<uniform> params: DofUniforms;
 
+const DOF_TAPS: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+    vec2<f32>(-0.184343, 0.168872),
+    vec2<f32>(0.030908, -0.352200),
+    vec2<f32>(0.263442, 0.343654),
+    vec2<f32>(-0.492363, -0.087058),
+    vec2<f32>(0.471710, -0.299983),
+    vec2<f32>(-0.159751, 0.591168),
+    vec2<f32>(-0.311912, -0.583276),
+    vec2<f32>(0.692857, 0.141240),
+    vec2<f32>(-0.649927, 0.374292),
+    vec2<f32>(0.264301, -0.745081),
+    vec2<f32>(0.317717, 0.765869),
+    vec2<f32>(-0.840724, -0.207807),
+    vec2<f32>(0.795944, -0.422749),
+    vec2<f32>(-0.369324, 0.859418),
+    vec2<f32>(-0.303706, -0.919382),
+    vec2<f32>(0.963038, 0.269367),
+);
+
 fn linearize_depth(depth: f32, near: f32, far: f32) -> f32 {
     let denom = max(far - depth * (far - near), 1e-4);
     return (near * far) / denom;
 }
 
-fn sample_coc(uv: vec2<f32>) -> f32 {
+fn sample_coc(uv: vec2<f32>, dims: vec2<i32>, dims_f: vec2<f32>) -> f32 {
     if (params.has_depth != 0u) {
-        let dims = vec2<i32>(textureDimensions(depth_tex));
-        let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+        let coord = clamp(vec2<i32>(uv * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
         let raw_depth = textureLoad(depth_tex, coord, 0);
         let linear_d = linearize_depth(raw_depth, max(params.near, 1e-4), max(params.far, 1.0));
         return clamp(abs(linear_d - params.focus_distance) / max(params.focus_range, 1e-4), 0.0, 1.0);
@@ -1099,25 +1221,22 @@ fn sample_coc(uv: vec2<f32>) -> f32 {
 @fragment
 fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let center = textureSample(input_tex, input_sampler, in.uv);
-    let center_coc = sample_coc(in.uv);
+    let dims = vec2<i32>(textureDimensions(depth_tex));
+    let dims_f = vec2<f32>(dims);
+    let center_coc = sample_coc(in.uv, dims, dims_f);
     let blur_px = center_coc * max(params.max_blur, 0.0);
     if (blur_px <= 0.1) {
         return center;
     }
 
-    let texel = vec2<f32>(params.inv_width, params.inv_height);
-    let golden_angle = 2.39996323;
+    let scale = vec2<f32>(params.inv_width, params.inv_height) * blur_px;
     var accum = center.rgb;
     var total_weight = 1.0;
 
-    for (var i: u32 = 1u; i <= 16u; i = i + 1u) {
-        let fi = f32(i);
-        let r = sqrt(fi / 16.0) * blur_px;
-        let angle = fi * golden_angle;
-        let offset = vec2<f32>(cos(angle), sin(angle)) * r * texel;
-        let tap_uv = clamp(in.uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
-        let tap_color = textureSample(input_tex, input_sampler, tap_uv).rgb;
-        let tap_coc = sample_coc(tap_uv);
+    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+        let tap_uv = clamp(in.uv + DOF_TAPS[i] * scale, vec2<f32>(0.0), vec2<f32>(1.0));
+        let tap_color = textureSampleLevel(input_tex, input_sampler, tap_uv, 0.0).rgb;
+        let tap_coc = sample_coc(tap_uv, dims, dims_f);
         let w = mix(0.25, 1.0, tap_coc);
         accum = accum + tap_color * w;
         total_weight = total_weight + w;
@@ -1130,6 +1249,20 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
 pub const WGSL_POST_SSAO: &str = r#"
 // #import "mani::fullscreen"
 
+// #ifdef SSAO_COMPOSITE
+@group(0) @binding(0) var input_tex: texture_2d<f32>;
+@group(0) @binding(1) var ao_tex: texture_2d<f32>;
+@group(0) @binding(2) var input_sampler: sampler;
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let color = textureSample(input_tex, input_sampler, in.uv);
+    let ao = textureSample(ao_tex, input_sampler, in.uv).r;
+    return vec4<f32>(color.rgb * ao, color.a);
+}
+// #endif
+
+// #ifndef SSAO_COMPOSITE
 struct SsaoUniforms {
     radius: f32,
     bias: f32,
@@ -1141,14 +1274,30 @@ struct SsaoUniforms {
     _pad: u32,
 };
 
-@group(0) @binding(0) var input_tex: texture_2d<f32>;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
-@group(0) @binding(2) var input_sampler: sampler;
-@group(0) @binding(3) var<uniform> params: SsaoUniforms;
+@group(0) @binding(0) var depth_tex: texture_depth_2d;
+@group(0) @binding(1) var<uniform> params: SsaoUniforms;
 
-fn load_depth_clamped(uv: vec2<f32>) -> f32 {
-    let dims = vec2<i32>(textureDimensions(depth_tex));
-    let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+const SSAO_KERNEL: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+    vec2<f32>(0.028871, 0.011959),
+    vec2<f32>(0.035870, 0.086597),
+    vec2<f32>(-0.059794, 0.144356),
+    vec2<f32>(-0.202098, 0.083712),
+    vec2<f32>(-0.259840, -0.107629),
+    vec2<f32>(-0.131522, -0.317522),
+    vec2<f32>(0.155465, -0.375325),
+    vec2<f32>(0.433068, -0.179383),
+    vec2<f32>(0.490810, 0.203299),
+    vec2<f32>(0.227175, 0.548448),
+    vec2<f32>(-0.251135, 0.606294),
+    vec2<f32>(-0.664037, 0.275053),
+    vec2<f32>(-0.721779, -0.298970),
+    vec2<f32>(-0.322827, -0.779373),
+    vec2<f32>(0.346806, -0.837263),
+    vec2<f32>(0.895006, -0.370724),
+);
+
+fn load_depth_clamped(uv: vec2<f32>, dims: vec2<i32>, dims_f: vec2<f32>) -> f32 {
+    let coord = clamp(vec2<i32>(uv * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
     return textureLoad(depth_tex, coord, 0);
 }
 
@@ -1158,30 +1307,33 @@ fn interleaved_noise(pixel: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let color = textureSample(input_tex, input_sampler, in.uv);
     if (params.has_depth == 0u) {
-        return color;
+        return vec4<f32>(1.0);
     }
 
-    let center_d = load_depth_clamped(in.uv);
+    let dims = vec2<i32>(textureDimensions(depth_tex));
+    let dims_f = vec2<f32>(dims);
+    let center_d = load_depth_clamped(in.uv, dims, dims_f);
     if (center_d >= 0.9999) {
-        return color;
+        return vec4<f32>(1.0);
     }
 
     let texel = vec2<f32>(params.inv_width, params.inv_height);
-    let dx = load_depth_clamped(in.uv + vec2<f32>(texel.x, 0.0)) - center_d;
-    let dy = load_depth_clamped(in.uv + vec2<f32>(0.0, texel.y)) - center_d;
+    let dx = load_depth_clamped(in.uv + vec2<f32>(texel.x, 0.0), dims, dims_f) - center_d;
+    let dy = load_depth_clamped(in.uv + vec2<f32>(0.0, texel.y), dims, dims_f) - center_d;
     let normal = normalize(vec3<f32>(-dx, -dy, max(texel.x, texel.y)));
 
     let base_angle = interleaved_noise(in.pos.xy) * 6.2831853;
+    let rot_c = cos(base_angle);
+    let rot_s = sin(base_angle);
     let radius_uv = texel * max(params.radius * 16.0, 1.0);
     var occlusion = 0.0;
 
     for (var i: u32 = 0u; i < 16u; i = i + 1u) {
-        let fi = (f32(i) + 0.5) / 16.0;
-        let angle = base_angle + fi * 12.5663706;
-        let offset = vec2<f32>(cos(angle), sin(angle)) * fi * radius_uv;
-        let sample_d = load_depth_clamped(in.uv + offset);
+        let k = SSAO_KERNEL[i];
+        let rotated = vec2<f32>(k.x * rot_c - k.y * rot_s, k.x * rot_s + k.y * rot_c);
+        let offset = rotated * radius_uv;
+        let sample_d = load_depth_clamped(in.uv + offset, dims, dims_f);
         let diff = center_d - sample_d;
         let range_check = smoothstep(0.0, 1.0, params.radius * 0.1 / max(abs(diff), 1e-5));
         let hemi = max(dot(normal, normalize(vec3<f32>(offset, max(diff, 1e-4)))), 0.0);
@@ -1190,10 +1342,11 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let ao_raw = clamp(1.0 - (occlusion / 16.0) * max(params.intensity, 0.0), 0.0, 1.0);
+    let ao_raw = clamp(1.0 - (occlusion * 0.0625) * max(params.intensity, 0.0), 0.0, 1.0);
     let ao = pow(ao_raw, max(params.power, 0.01));
-    return vec4<f32>(color.rgb * ao, color.a);
+    return vec4<f32>(ao, ao, ao, 1.0);
 }
+// #endif
 "#;
 
 pub const WGSL_POST_CHROMATIC_VIGNETTE: &str = r#"
@@ -1425,6 +1578,24 @@ mod tests {
             assert_eq!(
                 compiled.reflection.entry_points.len(),
                 expected_entry_points,
+                "shader {name} entry point count mismatch"
+            );
+        }
+
+        for (name, id, defines) in [
+            ("mani::pbr[ALPHA_TEST]", ids.pbr, &["ALPHA_TEST"][..]),
+            (
+                "mani::post_ssao[SSAO_COMPOSITE]",
+                ids.post_ssao,
+                &["SSAO_COMPOSITE"][..],
+            ),
+        ] {
+            let compiled = registry
+                .compile(id, defines)
+                .unwrap_or_else(|err| panic!("shader {name} failed naga validation: {err}"));
+            assert_eq!(
+                compiled.reflection.entry_points.len(),
+                2,
                 "shader {name} entry point count mismatch"
             );
         }

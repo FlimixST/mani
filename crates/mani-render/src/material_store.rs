@@ -1,10 +1,10 @@
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use mani_core::{ColorSpace, Handle, LinearColor, Pool};
 use mani_gpu::{BlendMode, GpuContext, GpuTexture, SamplerKey, TextureId};
 use mani_shader::{BindingKind, DynamicMaterial, ShaderId, ShaderRegistry};
+use rustc_hash::FxHashMap;
 
 use crate::error::RenderError;
 use crate::uniforms::PbrUniforms;
@@ -91,16 +91,28 @@ impl PbrMaterial {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CustomMaterialSignature {
+    shader_id: ShaderId,
+    defines: Vec<String>,
+    textures: Vec<(u32, TextureId, SamplerKey)>,
+    uniform_capacity: u64,
+    min_uniform_size: u64,
+}
+
 /// GPU-side representation of either a built-in PBR material or a custom `DynamicMaterial`.
 #[derive(Debug)]
 pub struct GpuMaterial {
     shader_id: ShaderId,
     blend_mode: BlendMode,
     cull_mode: Option<wgpu::Face>,
+    alpha_tested: bool,
     uniform_buffer: wgpu::Buffer,
     bind_group_layout: Arc<wgpu::BindGroupLayout>,
     bind_group: wgpu::BindGroup,
     is_custom: bool,
+    pbr_textures: [Option<TextureId>; 4],
+    custom_sig: Option<CustomMaterialSignature>,
 }
 
 impl GpuMaterial {
@@ -117,6 +129,11 @@ impl GpuMaterial {
     #[inline]
     pub const fn cull_mode(&self) -> Option<wgpu::Face> {
         self.cull_mode
+    }
+
+    #[inline]
+    pub const fn is_alpha_tested(&self) -> bool {
+        self.alpha_tested
     }
 
     #[inline]
@@ -148,7 +165,7 @@ pub struct MaterialStore {
     white_srgb: Arc<GpuTexture>,
     white_linear: Arc<GpuTexture>,
     flat_normal: Arc<GpuTexture>,
-    textures: HashMap<TextureId, Arc<GpuTexture>>,
+    textures: FxHashMap<TextureId, Arc<GpuTexture>>,
     materials: Pool<GpuMaterial>,
 }
 
@@ -180,7 +197,7 @@ impl MaterialStore {
             white_srgb,
             white_linear,
             flat_normal,
-            textures: HashMap::new(),
+            textures: FxHashMap::default(),
             materials: Pool::new(),
         })
     }
@@ -213,6 +230,26 @@ impl MaterialStore {
         handle: Handle<GpuMaterial>,
         material: &PbrMaterial,
     ) -> Result<(), RenderError> {
+        let new_textures = [
+            material.albedo_texture,
+            material.normal_texture,
+            material.metallic_roughness_texture,
+            material.emissive_texture,
+        ];
+        if let Some(slot) = self.materials.get_mut(handle) {
+            if !slot.is_custom && slot.pbr_textures == new_textures {
+                let uniforms = material.to_uniforms();
+                ctx.queue()
+                    .write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+                slot.blend_mode = material.blend_mode;
+                slot.cull_mode = material.cull_mode();
+                slot.alpha_tested = material.alpha_cutoff > 0.0;
+                return Ok(());
+            }
+        } else {
+            return Err(RenderError::InvalidMaterialHandle);
+        }
+
         let gpu_mat = self.build_pbr_gpu_material(ctx, material)?;
         let slot = self
             .materials
@@ -241,6 +278,40 @@ impl MaterialStore {
         handle: Handle<GpuMaterial>,
         material: &DynamicMaterial,
     ) -> Result<(), RenderError> {
+        if let Some(slot) = self.materials.get_mut(handle) {
+            if slot.is_custom
+                && let Some(sig) = &slot.custom_sig
+                && sig.shader_id == material.shader_id()
+                && sig.defines.as_slice() == material.defines()
+                && sig.textures.len() == material.textures().len()
+                && sig.textures.iter().zip(material.textures().iter()).all(
+                    |(&(b, t, s), slot_tex)| {
+                        b == slot_tex.binding && t == slot_tex.texture && s == slot_tex.sampler
+                    },
+                )
+            {
+                let uniform_bytes = material.uniform_bytes();
+                let byte_len = u64::try_from(uniform_bytes.len()).unwrap_or(u64::MAX);
+                if byte_len <= sig.uniform_capacity {
+                    if !uniform_bytes.is_empty() && byte_len < sig.min_uniform_size {
+                        return Err(RenderError::UniformSizeMismatch {
+                            expected: sig.min_uniform_size,
+                            actual: uniform_bytes.len(),
+                        });
+                    }
+                    if !uniform_bytes.is_empty() {
+                        ctx.queue()
+                            .write_buffer(&slot.uniform_buffer, 0, uniform_bytes);
+                    }
+                    slot.blend_mode = material.blend_mode();
+                    slot.cull_mode = material.cull_mode();
+                    return Ok(());
+                }
+            }
+        } else {
+            return Err(RenderError::InvalidMaterialHandle);
+        }
+
         let gpu_mat = self.build_custom_gpu_material(ctx, registry, material)?;
         let slot = self
             .materials
@@ -337,10 +408,18 @@ impl MaterialStore {
             shader_id: self.pbr_shader_id,
             blend_mode: material.blend_mode,
             cull_mode: material.cull_mode(),
+            alpha_tested: material.alpha_cutoff > 0.0,
             uniform_buffer,
             bind_group_layout: Arc::clone(&self.pbr_bgl),
             bind_group,
             is_custom: false,
+            pbr_textures: [
+                material.albedo_texture,
+                material.normal_texture,
+                material.metallic_roughness_texture,
+                material.emissive_texture,
+            ],
+            custom_sig: None,
         })
     }
 
@@ -392,10 +471,12 @@ impl MaterialStore {
             }
         }
 
+        let mut min_uniform_size = 0u64;
         let mut entries = Vec::with_capacity(layout_entries.len());
         for info in compiled.reflection.bindings.iter().filter(|b| b.group == 1) {
             match info.kind {
                 BindingKind::UniformBuffer { min_size } => {
+                    min_uniform_size = min_uniform_size.max(min_size);
                     if !uniform_bytes.is_empty() && (uniform_bytes.len() as u64) < min_size {
                         return Err(RenderError::UniformSizeMismatch {
                             expected: min_size,
@@ -456,10 +537,23 @@ impl MaterialStore {
             shader_id: material.shader_id(),
             blend_mode: material.blend_mode(),
             cull_mode: material.cull_mode(),
+            alpha_tested: false,
             uniform_buffer,
             bind_group_layout: bgl,
             bind_group,
             is_custom: true,
+            pbr_textures: [None; 4],
+            custom_sig: Some(CustomMaterialSignature {
+                shader_id: material.shader_id(),
+                defines: material.defines().to_vec(),
+                textures: material
+                    .textures()
+                    .iter()
+                    .map(|t| (t.binding, t.texture, t.sampler))
+                    .collect(),
+                uniform_capacity: min_buf_size,
+                min_uniform_size,
+            }),
         })
     }
 }

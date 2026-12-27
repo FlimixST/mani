@@ -875,7 +875,7 @@ fn load_animations(
                 }
                 gltf::animation::util::ReadOutputs::MorphTargetWeights(iter) => {
                     let flat_weights: Vec<f32> = iter.into_f32().collect();
-                    unpack_morph_tracks(&times, &flat_weights, interpolation, &mut morph_tracks)?;
+                    unpack_morph_tracks(&times, &flat_weights, &interpolation, &mut morph_tracks)?;
                 }
             }
         }
@@ -899,7 +899,7 @@ fn load_animations(
 fn unpack_morph_tracks(
     times: &[f32],
     flat_weights: &[f32],
-    interpolation: Interpolation,
+    interpolation: &Interpolation,
     out: &mut Vec<MorphTrack>,
 ) -> Result<(), AnimError> {
     let key_count = times.len();
@@ -908,7 +908,10 @@ fn unpack_morph_tracks(
     }
     let elements_per_key = match interpolation {
         Interpolation::CubicSpline => 3usize,
-        Interpolation::Step | Interpolation::Linear => 1usize,
+        Interpolation::Step
+        | Interpolation::Linear
+        | Interpolation::Bezier(_)
+        | Interpolation::BezierVec3(_) => 1usize,
     };
     let divisor = key_count
         .checked_mul(elements_per_key)
@@ -931,7 +934,10 @@ fn unpack_morph_tracks(
         })?;
         let mut values = Vec::with_capacity(key_count * elements_per_key);
         match interpolation {
-            Interpolation::Step | Interpolation::Linear => {
+            Interpolation::Step
+            | Interpolation::Linear
+            | Interpolation::Bezier(_)
+            | Interpolation::BezierVec3(_) => {
                 for key in 0..key_count {
                     values.push(flat_weights[key * target_count + target_idx]);
                 }
@@ -950,7 +956,7 @@ fn unpack_morph_tracks(
             weights: KeyframeTrack {
                 times: times.to_vec(),
                 values,
-                interpolation,
+                interpolation: interpolation.clone(),
             },
         });
     }

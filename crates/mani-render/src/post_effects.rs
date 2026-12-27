@@ -1,10 +1,11 @@
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use mani_core::LinearColor;
 use mani_gpu::{
-    BlendMode, GpuContext, MsaaSamples, PipelineCache, RenderPipelineKey, SamplerKey,
-    TransientTextureDesc, align_up,
+    BlendMode, GpuContext, MsaaSamples, PipelineCache, PooledTexture, RenderPipelineKey,
+    SamplerKey, TransientTextureDesc, align_up,
 };
 use mani_shader::{ShaderId, ShaderRegistry};
 
@@ -13,8 +14,9 @@ use crate::post::{PostContext, PostEffect};
 use crate::shaders::BuiltinShaders;
 
 const BLOOM_PASSES_MAX: u32 = 8;
+const BLOOM_PASSES_MAX_USIZE: usize = BLOOM_PASSES_MAX as usize;
 const BLOOM_SLOTS_MAX: u64 = 2 + 2 * (BLOOM_PASSES_MAX as u64);
-const BLOOM_PYRAMID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const SSAO_COMPOSITE_SHADER_BIT: u64 = 1u64 << 62;
 
 /// Configuration for [`BloomEffect`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,7 +68,11 @@ pub struct BloomEffect {
     composite_bgl: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     uniform_stride: u64,
+    pyramid_format: wgpu::TextureFormat,
     staging: Vec<u8>,
+    cached_extract_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    cached_mip_bgs: [Option<(wgpu::TextureView, wgpu::BindGroup)>; BLOOM_PASSES_MAX_USIZE],
+    cached_composite_bg: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
     pub config: BloomConfig,
 }
 
@@ -87,6 +93,14 @@ impl BloomEffect {
             mapped_at_creation: false,
         });
         let staging_len = usize::try_from(buffer_bytes).unwrap_or(4608);
+        let pyramid_format = if device
+            .features()
+            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
 
         Self {
             extract_shader: shaders.post_bloom_extract,
@@ -97,7 +111,11 @@ impl BloomEffect {
             composite_bgl,
             uniform_buffer,
             uniform_stride,
+            pyramid_format,
             staging: vec![0u8; staging_len],
+            cached_extract_bg: None,
+            cached_mip_bgs: std::array::from_fn(|_| None),
+            cached_composite_bg: None,
             config,
         }
     }
@@ -132,30 +150,32 @@ impl PostEffect for BloomEffect {
     }
 
     fn enabled(&self) -> bool {
-        self.config.enabled
+        self.config.enabled && self.config.intensity > 0.0
     }
 
     fn execute(&mut self, ctx: &mut PostContext<'_>) -> Result<(), RenderError> {
-        let passes = self.config.passes.clamp(1, BLOOM_PASSES_MAX);
-        let mut mip_sizes: Vec<(u32, u32)> = Vec::with_capacity(passes as usize);
+        let passes = self.config.passes.clamp(1, BLOOM_PASSES_MAX) as usize;
+        let mut mip_sizes = [(0u32, 0u32); BLOOM_PASSES_MAX_USIZE];
         let mut mip_w = (ctx.width / 2).max(1);
         let mut mip_h = (ctx.height / 2).max(1);
-        for _ in 0..passes {
-            mip_sizes.push((mip_w, mip_h));
+        for size in mip_sizes.iter_mut().take(passes) {
+            *size = (mip_w, mip_h);
             mip_w = (mip_w / 2).max(1);
             mip_h = (mip_h / 2).max(1);
         }
 
-        let mut mips = Vec::with_capacity(passes as usize);
-        for &(w, h) in &mip_sizes {
+        let mut mips: [Option<Arc<PooledTexture>>; BLOOM_PASSES_MAX_USIZE] =
+            std::array::from_fn(|_| None);
+        for i in 0..passes {
+            let (w, h) = mip_sizes[i];
             let desc = TransientTextureDesc {
                 width: NonZeroU32::new(w).unwrap_or(NonZeroU32::MIN),
                 height: NonZeroU32::new(h).unwrap_or(NonZeroU32::MIN),
-                format: BLOOM_PYRAMID_FORMAT,
+                format: self.pyramid_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
             };
-            mips.push(ctx.transient.acquire(ctx.ctx, desc));
+            mips[i] = Some(ctx.transient.acquire(ctx.ctx, desc));
         }
 
         // Stage all per-pass uniform slots before encoding so one write_buffer feeds every pass.
@@ -164,17 +184,21 @@ impl PostEffect for BloomEffect {
         let extract_offset = self.write_slot(slot_index, &extract_u);
         slot_index += 1;
 
-        let mut down_offsets = Vec::with_capacity((passes as usize).saturating_sub(1));
-        for &(w, h) in mip_sizes.iter().take((passes as usize).saturating_sub(1)) {
+        let step_count = passes.saturating_sub(1);
+        let mut down_offsets = [0u32; BLOOM_PASSES_MAX_USIZE];
+        for i in 0..step_count {
+            let (w, h) = mip_sizes[i];
             let u = self.make_uniforms(w, h);
-            down_offsets.push(self.write_slot(slot_index, &u));
+            down_offsets[i] = self.write_slot(slot_index, &u);
             slot_index += 1;
         }
 
-        let mut up_offsets = Vec::with_capacity((passes as usize).saturating_sub(1));
-        for &(w, h) in mip_sizes.iter().skip(1).rev() {
+        let mut up_offsets = [0u32; BLOOM_PASSES_MAX_USIZE];
+        for (step_idx, offset_slot) in up_offsets.iter_mut().enumerate().take(step_count) {
+            let src_idx = passes - 1 - step_idx;
+            let (w, h) = mip_sizes[src_idx];
             let u = self.make_uniforms(w, h);
-            up_offsets.push(self.write_slot(slot_index, &u));
+            *offset_slot = self.write_slot(slot_index, &u);
             slot_index += 1;
         }
 
@@ -197,7 +221,9 @@ impl PostEffect for BloomEffect {
             ctx.pipelines,
             ctx.shaders,
             self.extract_shader,
-            BLOOM_PYRAMID_FORMAT,
+            &[],
+            0,
+            self.pyramid_format,
             &self.single_bgl,
             "mani_post_bloom_extract",
         )?;
@@ -206,7 +232,9 @@ impl PostEffect for BloomEffect {
             ctx.pipelines,
             ctx.shaders,
             self.downsample_shader,
-            BLOOM_PYRAMID_FORMAT,
+            &[],
+            0,
+            self.pyramid_format,
             &self.single_bgl,
             "mani_post_bloom_downsample",
         )?;
@@ -215,7 +243,9 @@ impl PostEffect for BloomEffect {
             ctx.pipelines,
             ctx.shaders,
             self.upsample_shader,
-            BLOOM_PYRAMID_FORMAT,
+            &[],
+            0,
+            self.pyramid_format,
             &self.single_bgl,
             "mani_post_bloom_upsample",
         )?;
@@ -224,105 +254,128 @@ impl PostEffect for BloomEffect {
             ctx.pipelines,
             ctx.shaders,
             self.composite_shader,
+            &[],
+            0,
             ctx.output_format,
             &self.composite_bgl,
             "mani_post_bloom_composite",
         )?;
 
-        let extract_bg = create_bloom_single_bg(
-            ctx.ctx.device(),
-            &self.single_bgl,
-            ctx.input_view,
-            &sampler,
-            &self.uniform_buffer,
-            uniform_size,
-        );
-        encode_fullscreen_draw(
-            ctx.encoder,
-            &mips[0].view,
-            &extract_pipe,
-            &extract_bg,
-            &[extract_offset],
-            "mani_bloom_extract_pass",
-        );
-
-        for (i, &offset) in down_offsets.iter().enumerate() {
+        if !matches!(&self.cached_extract_bg, Some((v, _)) if v == ctx.input_view) {
             let bg = create_bloom_single_bg(
                 ctx.ctx.device(),
                 &self.single_bgl,
-                &mips[i].view,
+                ctx.input_view,
                 &sampler,
                 &self.uniform_buffer,
                 uniform_size,
             );
+            self.cached_extract_bg = Some((ctx.input_view.clone(), bg));
+        }
+
+        for i in 0..passes {
+            if let Some(ref mip) = mips[i]
+                && !matches!(&self.cached_mip_bgs[i], Some((v, _)) if v == &mip.view)
+            {
+                let bg = create_bloom_single_bg(
+                    ctx.ctx.device(),
+                    &self.single_bgl,
+                    &mip.view,
+                    &sampler,
+                    &self.uniform_buffer,
+                    uniform_size,
+                );
+                self.cached_mip_bgs[i] = Some((mip.view.clone(), bg));
+            }
+        }
+
+        if let (Some((_, extract_bg)), Some(mip0)) = (&self.cached_extract_bg, &mips[0]) {
             encode_fullscreen_draw(
                 ctx.encoder,
-                &mips[i + 1].view,
-                &down_pipe,
-                &bg,
-                &[offset],
-                "mani_bloom_down_pass",
+                &mip0.view,
+                &extract_pipe,
+                extract_bg,
+                &[extract_offset],
+                "mani_bloom_extract_pass",
             );
         }
 
-        for (step_idx, &offset) in up_offsets.iter().enumerate() {
-            let src_idx = (passes as usize) - 1 - step_idx;
+        for (i, &offset) in down_offsets.iter().take(step_count).enumerate() {
+            if let (Some((_, bg)), Some(dst)) = (&self.cached_mip_bgs[i], &mips[i + 1]) {
+                encode_fullscreen_draw(
+                    ctx.encoder,
+                    &dst.view,
+                    &down_pipe,
+                    bg,
+                    &[offset],
+                    "mani_bloom_down_pass",
+                );
+            }
+        }
+
+        for (step_idx, &offset) in up_offsets.iter().take(step_count).enumerate() {
+            let src_idx = passes - 1 - step_idx;
             let dst_idx = src_idx - 1;
-            let bg = create_bloom_single_bg(
-                ctx.ctx.device(),
-                &self.single_bgl,
-                &mips[src_idx].view,
-                &sampler,
-                &self.uniform_buffer,
-                uniform_size,
-            );
-            encode_fullscreen_draw(
-                ctx.encoder,
-                &mips[dst_idx].view,
-                &up_pipe,
-                &bg,
-                &[offset],
-                "mani_bloom_up_pass",
-            );
+            if let (Some((_, bg)), Some(dst)) = (&self.cached_mip_bgs[src_idx], &mips[dst_idx]) {
+                encode_fullscreen_draw(
+                    ctx.encoder,
+                    &dst.view,
+                    &up_pipe,
+                    bg,
+                    &[offset],
+                    "mani_bloom_up_pass",
+                );
+            }
         }
 
-        let composite_bg = ctx
-            .ctx
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mani_post_bloom_composite_bg"),
-                layout: &self.composite_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(ctx.input_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&mips[0].view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.uniform_buffer,
-                            offset: 0,
-                            size: uniform_size,
-                        }),
-                    },
-                ],
-            });
-        encode_fullscreen_draw(
-            ctx.encoder,
-            ctx.output_view,
-            &composite_pipe,
-            &composite_bg,
-            &[composite_offset],
-            "mani_bloom_composite_pass",
-        );
+        if let Some(ref mip0) = mips[0] {
+            let needs_comp = !matches!(
+                &self.cached_composite_bg,
+                Some((in_v, m0_v, _)) if in_v == ctx.input_view && m0_v == &mip0.view
+            );
+            if needs_comp {
+                let bg = ctx
+                    .ctx
+                    .device()
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("mani_post_bloom_composite_bg"),
+                        layout: &self.composite_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(ctx.input_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&mip0.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.uniform_buffer,
+                                    offset: 0,
+                                    size: uniform_size,
+                                }),
+                            },
+                        ],
+                    });
+                self.cached_composite_bg = Some((ctx.input_view.clone(), mip0.view.clone(), bg));
+            }
+            if let Some((_, _, ref composite_bg)) = self.cached_composite_bg {
+                encode_fullscreen_draw(
+                    ctx.encoder,
+                    ctx.output_view,
+                    &composite_pipe,
+                    composite_bg,
+                    &[composite_offset],
+                    "mani_bloom_composite_pass",
+                );
+            }
+        }
 
         Ok(())
     }
@@ -375,6 +428,7 @@ pub struct DofEffect {
     uniform_buffer: wgpu::Buffer,
     _fallback_depth_tex: wgpu::Texture,
     fallback_depth_view: wgpu::TextureView,
+    cached_bg: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
     pub config: DofConfig,
 }
 
@@ -391,6 +445,7 @@ impl DofEffect {
             uniform_buffer,
             _fallback_depth_tex,
             fallback_depth_view,
+            cached_bg: None,
             config,
         }
     }
@@ -402,7 +457,7 @@ impl PostEffect for DofEffect {
     }
 
     fn enabled(&self) -> bool {
-        self.config.enabled
+        self.config.enabled && self.config.max_blur > 0.1
     }
 
     fn execute(&mut self, ctx: &mut PostContext<'_>) -> Result<(), RenderError> {
@@ -424,33 +479,45 @@ impl PostEffect for DofEffect {
             .queue()
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
-        let bind_group = create_depth_post_bg(
-            ctx.ctx.device(),
-            "mani_post_dof_bg",
-            &self.bgl,
-            ctx.input_view,
-            depth_view,
-            &sampler,
-            &self.uniform_buffer,
+        let needs_rebuild = !matches!(
+            &self.cached_bg,
+            Some((in_v, dep_v, _)) if in_v == ctx.input_view && dep_v == depth_view
         );
+        if needs_rebuild {
+            let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
+            let bg = create_depth_post_bg(
+                ctx.ctx.device(),
+                "mani_post_dof_bg",
+                &self.bgl,
+                ctx.input_view,
+                depth_view,
+                &sampler,
+                &self.uniform_buffer,
+            );
+            self.cached_bg = Some((ctx.input_view.clone(), depth_view.clone(), bg));
+        }
+
         let pipeline = get_or_create_fullscreen_pipeline(
             ctx.ctx,
             ctx.pipelines,
             ctx.shaders,
             self.shader_id,
+            &[],
+            0,
             ctx.output_format,
             &self.bgl,
             "mani_post_dof",
         )?;
-        encode_fullscreen_draw(
-            ctx.encoder,
-            ctx.output_view,
-            &pipeline,
-            &bind_group,
-            &[],
-            "mani_post_dof_pass",
-        );
+        if let Some((_, _, ref bind_group)) = self.cached_bg {
+            encode_fullscreen_draw(
+                ctx.encoder,
+                ctx.output_view,
+                &pipeline,
+                bind_group,
+                &[],
+                "mani_post_dof_pass",
+            );
+        }
         Ok(())
     }
 }
@@ -492,14 +559,17 @@ struct SsaoUniforms {
 
 const _: () = assert!(size_of::<SsaoUniforms>() == 32);
 
-/// Hemisphere screen-space ambient occlusion post effect.
+/// Half-resolution hemisphere screen-space ambient occlusion post effect.
 #[derive(Debug)]
 pub struct SsaoEffect {
     shader_id: ShaderId,
-    bgl: wgpu::BindGroupLayout,
+    ao_bgl: wgpu::BindGroupLayout,
+    composite_bgl: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     _fallback_depth_tex: wgpu::Texture,
     fallback_depth_view: wgpu::TextureView,
+    cached_ao_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    cached_composite_bg: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
     pub config: SsaoConfig,
 }
 
@@ -507,15 +577,19 @@ impl SsaoEffect {
     pub fn new(ctx: &GpuContext, shader_id: ShaderId, config: SsaoConfig) -> Self {
         let device = ctx.device();
         let size = u64::try_from(size_of::<SsaoUniforms>()).unwrap_or(32);
-        let bgl = create_depth_post_bgl(device, "mani_post_ssao_bgl", size);
+        let ao_bgl = create_ssao_ao_bgl(device, size);
+        let composite_bgl = create_ssao_composite_bgl(device);
         let uniform_buffer = create_uniform_buffer(device, "mani_post_ssao_uniforms", size);
         let (_fallback_depth_tex, fallback_depth_view) = create_fallback_depth_texture(device);
         Self {
             shader_id,
-            bgl,
+            ao_bgl,
+            composite_bgl,
             uniform_buffer,
             _fallback_depth_tex,
             fallback_depth_view,
+            cached_ao_bg: None,
+            cached_composite_bg: None,
             config,
         }
     }
@@ -527,7 +601,7 @@ impl PostEffect for SsaoEffect {
     }
 
     fn enabled(&self) -> bool {
-        self.config.enabled
+        self.config.enabled && self.config.intensity > 0.0
     }
 
     fn execute(&mut self, ctx: &mut PostContext<'_>) -> Result<(), RenderError> {
@@ -535,13 +609,26 @@ impl PostEffect for SsaoEffect {
             Some(view) => (view, 1u32),
             None => (&self.fallback_depth_view, 0u32),
         };
+        let half_w = (ctx.width / 2).max(1);
+        let half_h = (ctx.height / 2).max(1);
+        let ao_tex = ctx.transient.acquire(
+            ctx.ctx,
+            TransientTextureDesc {
+                width: NonZeroU32::new(half_w).unwrap_or(NonZeroU32::MIN),
+                height: NonZeroU32::new(half_h).unwrap_or(NonZeroU32::MIN),
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+            },
+        );
+
         let uniforms = SsaoUniforms {
             radius: self.config.radius,
             bias: self.config.bias,
             intensity: self.config.intensity,
             power: self.config.power,
-            inv_width: 1.0 / (ctx.width.max(1) as f32),
-            inv_height: 1.0 / (ctx.height.max(1) as f32),
+            inv_width: 1.0 / (half_w as f32),
+            inv_height: 1.0 / (half_h as f32),
             has_depth,
             _pad: 0,
         };
@@ -549,33 +636,100 @@ impl PostEffect for SsaoEffect {
             .queue()
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
-        let bind_group = create_depth_post_bg(
-            ctx.ctx.device(),
-            "mani_post_ssao_bg",
-            &self.bgl,
-            ctx.input_view,
-            depth_view,
-            &sampler,
-            &self.uniform_buffer,
-        );
-        let pipeline = get_or_create_fullscreen_pipeline(
+        if !matches!(&self.cached_ao_bg, Some((v, _)) if v == depth_view) {
+            let bg = ctx
+                .ctx
+                .device()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mani_post_ssao_ao_bg"),
+                    layout: &self.ao_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.uniform_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+            self.cached_ao_bg = Some((depth_view.clone(), bg));
+        }
+
+        let ao_pipeline = get_or_create_fullscreen_pipeline(
             ctx.ctx,
             ctx.pipelines,
             ctx.shaders,
             self.shader_id,
-            ctx.output_format,
-            &self.bgl,
-            "mani_post_ssao",
-        )?;
-        encode_fullscreen_draw(
-            ctx.encoder,
-            ctx.output_view,
-            &pipeline,
-            &bind_group,
             &[],
-            "mani_post_ssao_pass",
+            0,
+            wgpu::TextureFormat::R8Unorm,
+            &self.ao_bgl,
+            "mani_post_ssao_ao",
+        )?;
+        if let Some((_, ref ao_bg)) = self.cached_ao_bg {
+            encode_fullscreen_draw(
+                ctx.encoder,
+                &ao_tex.view,
+                &ao_pipeline,
+                ao_bg,
+                &[],
+                "mani_post_ssao_ao_pass",
+            );
+        }
+
+        let needs_comp = !matches!(
+            &self.cached_composite_bg,
+            Some((in_v, ao_v, _)) if in_v == ctx.input_view && ao_v == &ao_tex.view
         );
+        if needs_comp {
+            let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
+            let bg = ctx
+                .ctx
+                .device()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mani_post_ssao_composite_bg"),
+                    layout: &self.composite_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(ctx.input_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&ao_tex.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
+            self.cached_composite_bg = Some((ctx.input_view.clone(), ao_tex.view.clone(), bg));
+        }
+
+        let composite_pipeline = get_or_create_fullscreen_pipeline(
+            ctx.ctx,
+            ctx.pipelines,
+            ctx.shaders,
+            self.shader_id,
+            &["SSAO_COMPOSITE"],
+            SSAO_COMPOSITE_SHADER_BIT,
+            ctx.output_format,
+            &self.composite_bgl,
+            "mani_post_ssao_composite",
+        )?;
+        if let Some((_, _, ref comp_bg)) = self.cached_composite_bg {
+            encode_fullscreen_draw(
+                ctx.encoder,
+                ctx.output_view,
+                &composite_pipeline,
+                comp_bg,
+                &[],
+                "mani_post_ssao_composite_pass",
+            );
+        }
         Ok(())
     }
 }
@@ -629,6 +783,7 @@ pub struct ChromaticVignetteEffect {
     shader_id: ShaderId,
     bgl: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
+    cached_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     pub config: ChromaticVignetteConfig,
 }
 
@@ -673,6 +828,7 @@ impl ChromaticVignetteEffect {
             shader_id,
             bgl,
             uniform_buffer,
+            cached_bg: None,
             config,
         }
     }
@@ -685,6 +841,12 @@ impl PostEffect for ChromaticVignetteEffect {
 
     fn enabled(&self) -> bool {
         self.config.enabled
+            && (self.config.chromatic_aberration.abs() > 1e-6
+                || self.config.vignette_intensity > 0.0
+                || (self.config.saturation - 1.0).abs() > 1e-5
+                || (self.config.contrast - 1.0).abs() > 1e-5
+                || self.config.brightness.abs() > 1e-5
+                || (self.config.exposure - 1.0).abs() > 1e-5)
     }
 
     fn execute(&mut self, ctx: &mut PostContext<'_>) -> Result<(), RenderError> {
@@ -702,46 +864,53 @@ impl PostEffect for ChromaticVignetteEffect {
             .queue()
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
-        let bind_group = ctx
-            .ctx
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mani_post_chromatic_vignette_bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(ctx.input_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                ],
-            });
+        if !matches!(&self.cached_bg, Some((v, _)) if v == ctx.input_view) {
+            let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
+            let bg = ctx
+                .ctx
+                .device()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mani_post_chromatic_vignette_bg"),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(ctx.input_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: self.uniform_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+            self.cached_bg = Some((ctx.input_view.clone(), bg));
+        }
 
         let pipeline = get_or_create_fullscreen_pipeline(
             ctx.ctx,
             ctx.pipelines,
             ctx.shaders,
             self.shader_id,
+            &[],
+            0,
             ctx.output_format,
             &self.bgl,
             "mani_post_chromatic_vignette",
         )?;
-        encode_fullscreen_draw(
-            ctx.encoder,
-            ctx.output_view,
-            &pipeline,
-            &bind_group,
-            &[],
-            "mani_post_chromatic_vignette_pass",
-        );
+        if let Some((_, ref bind_group)) = self.cached_bg {
+            encode_fullscreen_draw(
+                ctx.encoder,
+                ctx.output_view,
+                &pipeline,
+                bind_group,
+                &[],
+                "mani_post_chromatic_vignette_pass",
+            );
+        }
         Ok(())
     }
 }
@@ -811,6 +980,7 @@ pub struct FogEffect {
     uniform_buffer: wgpu::Buffer,
     _fallback_depth_tex: wgpu::Texture,
     fallback_depth_view: wgpu::TextureView,
+    cached_bg: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
     pub config: FogConfig,
     pub near: f32,
     pub far: f32,
@@ -829,6 +999,7 @@ impl FogEffect {
             uniform_buffer,
             _fallback_depth_tex,
             fallback_depth_view,
+            cached_bg: None,
             config,
             near: 0.1,
             far: 200.0,
@@ -842,7 +1013,7 @@ impl PostEffect for FogEffect {
     }
 
     fn enabled(&self) -> bool {
-        self.config.enabled
+        self.config.enabled && (self.config.mode == FogMode::Linear || self.config.density > 0.0)
     }
 
     fn execute(&mut self, ctx: &mut PostContext<'_>) -> Result<(), RenderError> {
@@ -865,33 +1036,45 @@ impl PostEffect for FogEffect {
             .queue()
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
-        let bind_group = create_depth_post_bg(
-            ctx.ctx.device(),
-            "mani_post_fog_bg",
-            &self.bgl,
-            ctx.input_view,
-            depth_view,
-            &sampler,
-            &self.uniform_buffer,
+        let needs_rebuild = !matches!(
+            &self.cached_bg,
+            Some((in_v, dep_v, _)) if in_v == ctx.input_view && dep_v == depth_view
         );
+        if needs_rebuild {
+            let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
+            let bg = create_depth_post_bg(
+                ctx.ctx.device(),
+                "mani_post_fog_bg",
+                &self.bgl,
+                ctx.input_view,
+                depth_view,
+                &sampler,
+                &self.uniform_buffer,
+            );
+            self.cached_bg = Some((ctx.input_view.clone(), depth_view.clone(), bg));
+        }
+
         let pipeline = get_or_create_fullscreen_pipeline(
             ctx.ctx,
             ctx.pipelines,
             ctx.shaders,
             self.shader_id,
+            &[],
+            0,
             ctx.output_format,
             &self.bgl,
             "mani_post_fog",
         )?;
-        encode_fullscreen_draw(
-            ctx.encoder,
-            ctx.output_view,
-            &pipeline,
-            &bind_group,
-            &[],
-            "mani_post_fog_pass",
-        );
+        if let Some((_, _, ref bind_group)) = self.cached_bg {
+            encode_fullscreen_draw(
+                ctx.encoder,
+                ctx.output_view,
+                &pipeline,
+                bind_group,
+                &[],
+                "mani_post_fog_pass",
+            );
+        }
         Ok(())
     }
 }
@@ -1115,17 +1298,82 @@ fn create_fallback_depth_texture(device: &wgpu::Device) -> (wgpu::Texture, wgpu:
     (texture, view)
 }
 
+fn create_ssao_ao_bgl(device: &wgpu::Device, uniform_size: u64) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("mani_post_ssao_ao_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(uniform_size),
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+fn create_ssao_composite_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("mani_post_ssao_composite_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn get_or_create_fullscreen_pipeline(
     ctx: &GpuContext,
     pipelines: &mut PipelineCache<RenderPipelineKey>,
     shaders: &ShaderRegistry,
     shader_id: ShaderId,
+    defines: &[&str],
+    shader_key_bits: u64,
     output_format: wgpu::TextureFormat,
     bgl: &wgpu::BindGroupLayout,
     label: &'static str,
 ) -> Result<std::sync::Arc<wgpu::RenderPipeline>, RenderError> {
     let key = RenderPipelineKey {
-        shader_id: shader_id.raw(),
+        shader_id: shader_id.raw() | shader_key_bits,
         target_format: output_format,
         depth_format: None,
         msaa: MsaaSamples::Off,
@@ -1133,7 +1381,7 @@ fn get_or_create_fullscreen_pipeline(
         cull_mode: None,
     };
     pipelines.get_or_create_render(key, || -> Result<_, RenderError> {
-        let (module, _) = shaders.create_wgpu_module(ctx.device(), shader_id, &[])?;
+        let module = shaders.get_or_create_wgpu_module(ctx.device(), shader_id, defines)?;
         let layout = ctx
             .device()
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

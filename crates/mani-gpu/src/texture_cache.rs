@@ -1,8 +1,8 @@
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 
 use mani_core::{ColorSpace, ImageData};
+use rustc_hash::FxHashMap;
 
 use crate::device::GpuContext;
 use crate::error::GpuError;
@@ -13,6 +13,54 @@ use crate::texture::{GpuTexture, TextureId};
 pub enum TextureCacheKey {
     Hash(u64),
     Named(String),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum TextureCacheKeyRef<'a> {
+    Hash(u64),
+    Named(&'a str),
+}
+
+trait KeyLookup {
+    fn as_key_ref(&self) -> TextureCacheKeyRef<'_>;
+}
+
+impl KeyLookup for TextureCacheKey {
+    fn as_key_ref(&self) -> TextureCacheKeyRef<'_> {
+        match self {
+            Self::Hash(h) => TextureCacheKeyRef::Hash(*h),
+            Self::Named(s) => TextureCacheKeyRef::Named(s.as_str()),
+        }
+    }
+}
+
+impl KeyLookup for TextureCacheKeyRef<'_> {
+    fn as_key_ref(&self) -> TextureCacheKeyRef<'_> {
+        match *self {
+            Self::Hash(h) => TextureCacheKeyRef::Hash(h),
+            Self::Named(s) => TextureCacheKeyRef::Named(s),
+        }
+    }
+}
+
+impl<'a> Borrow<dyn KeyLookup + 'a> for TextureCacheKey {
+    fn borrow(&self) -> &(dyn KeyLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn KeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_key_ref() == other.as_key_ref()
+    }
+}
+
+impl Eq for dyn KeyLookup + '_ {}
+
+impl Hash for dyn KeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_key_ref().hash(state);
+    }
 }
 
 impl From<u64> for TextureCacheKey {
@@ -58,7 +106,7 @@ where
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
-    index_by_key: HashMap<K, usize>,
+    index_by_key: FxHashMap<K, usize>,
     nodes: Vec<Option<LruNode<K>>>,
     free_slots: Vec<usize>,
     head: Option<usize>,
@@ -76,7 +124,10 @@ where
             max_entries: clamped_entries,
             max_bytes,
             total_bytes: 0,
-            index_by_key: HashMap::with_capacity(clamped_entries.min(256)),
+            index_by_key: FxHashMap::with_capacity_and_hasher(
+                clamped_entries.min(256),
+                Default::default(),
+            ),
             nodes: Vec::with_capacity(clamped_entries.min(256)),
             free_slots: Vec::new(),
             head: None,
@@ -153,6 +204,32 @@ where
                 width: image.width,
                 height: image.height,
             });
+        }
+
+        // Pre-evict before GPU upload so peak VRAM stays within max_bytes.
+        let estimated_bytes = estimate_texture_bytes(image.width, image.height, 4, generate_mips);
+        let existing_bytes = self
+            .index_by_key
+            .get(&key)
+            .and_then(|&idx| self.nodes.get(idx))
+            .and_then(Option::as_ref)
+            .map_or(0, |node| node.entry.byte_size);
+        let has_existing = self.index_by_key.contains_key(&key);
+        while !self.index_by_key.is_empty()
+            && (self
+                .index_by_key
+                .len()
+                .saturating_sub(usize::from(has_existing))
+                >= self.max_entries
+                || self
+                    .total_bytes
+                    .saturating_sub(existing_bytes)
+                    .saturating_add(estimated_bytes)
+                    > self.max_bytes)
+        {
+            if !self.evict_lru() {
+                break;
+            }
         }
 
         let texture = GpuTexture::from_image(ctx, image, color_space, generate_mips, None)?;
@@ -353,6 +430,30 @@ where
     }
 }
 
+impl TextureCache<TextureCacheKey> {
+    /// Looks up a named texture without allocating a `String` key and marks it most recently used.
+    pub fn get_named(&mut self, name: &str) -> Option<&GpuTexture> {
+        let lookup = TextureCacheKeyRef::Named(name);
+        let idx = *self.index_by_key.get(&lookup as &dyn KeyLookup)?;
+        self.move_to_front(idx);
+        self.nodes
+            .get(idx)?
+            .as_ref()
+            .map(|node| &node.entry.texture)
+    }
+
+    /// Looks up a named texture ID without allocating a `String` key and marks it most recently used.
+    pub fn get_named_id(&mut self, name: &str) -> Option<TextureId> {
+        self.get_named(name).map(GpuTexture::id)
+    }
+
+    /// Checks whether a named key is cached without allocating a `String` key.
+    pub fn contains_named(&self, name: &str) -> bool {
+        let lookup = TextureCacheKeyRef::Named(name);
+        self.index_by_key.contains_key(&lookup as &dyn KeyLookup)
+    }
+}
+
 fn estimate_texture_bytes(
     width: u32,
     height: u32,
@@ -448,8 +549,9 @@ mod tests {
         );
         assert_eq!(cache.has_mips(&TextureCacheKey::from(2u64)), Some(true));
 
-        // Touch "a" so key 2 becomes the least recently used entry.
-        assert_eq!(cache.get_id(&TextureCacheKey::from("a")), Some(id_a));
+        // Touch "a" via zero-allocation named lookup so key 2 becomes the least recently used entry.
+        assert!(cache.contains_named("a"));
+        assert_eq!(cache.get_named_id("a"), Some(id_a));
         assert_ne!(id_a, id_b);
 
         let id_c = match cache.insert_image(

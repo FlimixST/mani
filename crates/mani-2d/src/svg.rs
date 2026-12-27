@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use resvg::tiny_skia;
 use resvg::usvg;
+use rustc_hash::FxHashMap;
 
 use crate::atlas::{Atlas, AtlasRect};
 use crate::error::Error2D;
@@ -35,7 +35,7 @@ impl SvgKey {
 /// Rasterizes SVG documents via `resvg` and caches them inside an [`Atlas`].
 pub struct SvgCache {
     atlas: Atlas,
-    entries: HashMap<SvgKey, AtlasRect>,
+    entries: FxHashMap<SvgKey, AtlasRect>,
     options: usvg::Options<'static>,
 }
 
@@ -54,7 +54,7 @@ impl SvgCache {
         let atlas = Atlas::new(atlas_width, atlas_height)?;
         Ok(Self {
             atlas,
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             options: usvg::Options::default(),
         })
     }
@@ -152,25 +152,21 @@ fn rasterize_svg_with_options(
     let transform = tiny_skia::Transform::from_scale(scale_x, scale_y);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    // Convert tiny-skia premultiplied RGBA8 into straight RGBA8 so atlas entries match ImageData.
-    let premul = pixmap.data();
-    let mut straight = vec![0u8; premul.len()];
-    for (src, dst) in premul.chunks_exact(4).zip(straight.chunks_exact_mut(4)) {
-        let a = src[3];
+    // Convert tiny-skia premultiplied RGBA8 into straight RGBA8 in-place.
+    let mut pixels = pixmap.take();
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3];
         if a == 0 {
-            dst.fill(0);
-        } else if a == 255 {
-            dst.copy_from_slice(src);
-        } else {
+            px.fill(0);
+        } else if a < 255 {
             let a_u16 = u16::from(a);
-            dst[0] = u8::try_from((u16::from(src[0]) * 255 / a_u16).min(255)).unwrap_or(255);
-            dst[1] = u8::try_from((u16::from(src[1]) * 255 / a_u16).min(255)).unwrap_or(255);
-            dst[2] = u8::try_from((u16::from(src[2]) * 255 / a_u16).min(255)).unwrap_or(255);
-            dst[3] = a;
+            px[0] = u8::try_from((u16::from(px[0]) * 255 / a_u16).min(255)).unwrap_or(255);
+            px[1] = u8::try_from((u16::from(px[1]) * 255 / a_u16).min(255)).unwrap_or(255);
+            px[2] = u8::try_from((u16::from(px[2]) * 255 / a_u16).min(255)).unwrap_or(255);
         }
     }
 
-    Ok(straight)
+    Ok(pixels)
 }
 
 #[cfg(test)]

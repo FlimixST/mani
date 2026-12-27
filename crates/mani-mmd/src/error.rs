@@ -24,8 +24,8 @@ pub enum MmdError {
     #[error("animation conversion error: {0}")]
     Anim(#[from] mani_anim::AnimError),
 
-    #[error("physics bridge error: {0}")]
-    Physics(#[from] mani_physics::PhysicsError),
+    #[error("bullet physics error: {0}")]
+    Physics(String),
 
     #[error("shader error: {0}")]
     Shader(#[from] mani_shader::ShaderError),

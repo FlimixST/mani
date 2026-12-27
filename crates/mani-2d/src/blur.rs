@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use mani_gpu::{
-    BlendMode, GpuContext, PooledTexture, SamplerKey, TransientTextureDesc, TransientTexturePool,
+    BlendMode, GpuContext, GpuTexture, PooledTexture, SamplerKey, TextureId, TransientTextureDesc,
+    TransientTexturePool,
 };
 use mani_shader::{ShaderId, ShaderRegistry};
 
@@ -11,15 +12,15 @@ use crate::error::Error2D;
 use crate::filter::FullscreenPass;
 
 const MAX_BLUR_PASSES: u32 = 8;
+const MAX_BLUR_PASSES_USIZE: usize = MAX_BLUR_PASSES as usize;
 
 /// Dual Kawase downsample shader importing `mani::fullscreen`.
 pub const WGSL_KAWASE_DOWN: &str = r#"
 // #import "mani::fullscreen"
 
 struct KawaseUniform {
-    texel_size: vec2<f32>,
-    offset: f32,
-    _pad: f32,
+    half_px: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: KawaseUniform;
@@ -28,7 +29,7 @@ struct KawaseUniform {
 
 @fragment
 fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let half_px = params.texel_size * (0.5 + params.offset);
+    let half_px = params.half_px;
     var sum = textureSample(src_tex, src_sampler, in.uv) * 4.0;
     sum += textureSample(src_tex, src_sampler, in.uv - half_px);
     sum += textureSample(src_tex, src_sampler, in.uv + half_px);
@@ -43,9 +44,8 @@ pub const WGSL_KAWASE_UP: &str = r#"
 // #import "mani::fullscreen"
 
 struct KawaseUniform {
-    texel_size: vec2<f32>,
-    offset: f32,
-    _pad: f32,
+    half_px: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: KawaseUniform;
@@ -54,7 +54,7 @@ struct KawaseUniform {
 
 @fragment
 fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
-    let half_px = params.texel_size * (0.5 + params.offset);
+    let half_px = params.half_px;
     var sum = vec4<f32>(0.0);
     sum += textureSample(src_tex, src_sampler, in.uv + vec2<f32>(-half_px.x * 2.0, 0.0));
     sum += textureSample(src_tex, src_sampler, in.uv + vec2<f32>(-half_px.x, half_px.y)) * 2.0;
@@ -71,9 +71,8 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct KawaseUniform {
-    texel_size: [f32; 2],
-    offset: f32,
-    _pad: f32,
+    half_px: [f32; 2],
+    _pad: [f32; 2],
 }
 
 const _: () = assert!(size_of::<KawaseUniform>() == 16);
@@ -127,6 +126,69 @@ impl KawaseBlur {
         passes: u32,
         offset: f32,
     ) -> Result<(), Error2D> {
+        self.apply_inner(
+            ctx,
+            encoder,
+            shaders,
+            fullscreen,
+            pool,
+            None,
+            source_view,
+            source_size,
+            target_view,
+            target_format,
+            passes,
+            offset,
+        )
+    }
+
+    /// Blurs a [`GpuTexture`] into `target_view`, reusing cached bind groups for all passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_texture(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        shaders: &ShaderRegistry,
+        fullscreen: &mut FullscreenPass,
+        pool: &mut TransientTexturePool,
+        source: &GpuTexture,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        passes: u32,
+        offset: f32,
+    ) -> Result<(), Error2D> {
+        self.apply_inner(
+            ctx,
+            encoder,
+            shaders,
+            fullscreen,
+            pool,
+            Some(source.id()),
+            source.view(),
+            source.size(),
+            target_view,
+            target_format,
+            passes,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inner(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        shaders: &ShaderRegistry,
+        fullscreen: &mut FullscreenPass,
+        pool: &mut TransientTexturePool,
+        source_id: Option<TextureId>,
+        source_view: &wgpu::TextureView,
+        source_size: (u32, u32),
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        passes: u32,
+        offset: f32,
+    ) -> Result<(), Error2D> {
         if source_size.0 == 0 || source_size.1 == 0 {
             return Err(Error2D::InvalidDimensions {
                 width: source_size.0,
@@ -138,7 +200,9 @@ impl KawaseBlur {
         }
 
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let mut pyramid: Vec<Arc<PooledTexture>> = Vec::with_capacity(passes as usize);
+        let mut pyramid: [Option<Arc<PooledTexture>>; MAX_BLUR_PASSES_USIZE] =
+            [const { None }; MAX_BLUR_PASSES_USIZE];
+        let mut level_count = 0usize;
         let mut cur_w = source_size.0;
         let mut cur_h = source_size.1;
         for _ in 0..passes {
@@ -161,7 +225,11 @@ impl KawaseBlur {
                     usage,
                 },
             );
-            pyramid.push(tex);
+            pyramid[level_count] = Some(tex);
+            level_count += 1;
+            if cur_w == 1 && cur_h == 1 {
+                break;
+            }
         }
 
         let down_pipeline = fullscreen.prepare_pipeline(
@@ -179,65 +247,116 @@ impl KawaseBlur {
             BlendMode::Opaque,
         )?;
 
-        // Stage all downsample and upsample uniforms before encoding so one flush covers all passes.
-        let mut down_offsets = Vec::with_capacity(pyramid.len());
+        let half_scale = 0.5 + offset;
+        let mut down_offsets = [0u32; MAX_BLUR_PASSES_USIZE];
         let mut src_dims = source_size;
-        for level in &pyramid {
-            let uniform = KawaseUniform {
-                texel_size: [1.0 / src_dims.0 as f32, 1.0 / src_dims.1 as f32],
-                offset,
-                _pad: 0.0,
+        for (idx, slot) in pyramid.iter().take(level_count).enumerate() {
+            let Some(level) = slot else {
+                continue;
             };
-            down_offsets.push(fullscreen.push_uniform(&uniform)?);
+            let uniform = KawaseUniform {
+                half_px: [
+                    half_scale / src_dims.0 as f32,
+                    half_scale / src_dims.1 as f32,
+                ],
+                _pad: [0.0; 2],
+            };
+            down_offsets[idx] = fullscreen.push_uniform(&uniform)?;
             src_dims = (level.desc.width.get(), level.desc.height.get());
         }
 
-        let mut up_offsets = Vec::with_capacity(pyramid.len());
-        for idx in (0..pyramid.len()).rev() {
-            let level = &pyramid[idx];
-            let uniform = KawaseUniform {
-                texel_size: [
-                    1.0 / level.desc.width.get() as f32,
-                    1.0 / level.desc.height.get() as f32,
-                ],
-                offset,
-                _pad: 0.0,
+        let mut up_offsets = [0u32; MAX_BLUR_PASSES_USIZE];
+        for (step, idx) in (0..level_count).rev().enumerate() {
+            let Some(level) = &pyramid[idx] else {
+                continue;
             };
-            up_offsets.push(fullscreen.push_uniform(&uniform)?);
+            let uniform = KawaseUniform {
+                half_px: [
+                    half_scale / level.desc.width.get() as f32,
+                    half_scale / level.desc.height.get() as f32,
+                ],
+                _pad: [0.0; 2],
+            };
+            up_offsets[step] = fullscreen.push_uniform(&uniform)?;
         }
 
         fullscreen.flush_uniforms(ctx);
 
-        // Downsample chain: source_view -> pyramid[0] -> ... -> pyramid[n - 1].
-        for (idx, level) in pyramid.iter().enumerate() {
-            let input_view = if idx == 0 {
-                source_view
-            } else {
-                &pyramid[idx - 1].view
+        // Downsample chain: source_view -> pyramid[0] -> ... -> pyramid[level_count - 1].
+        for idx in 0..level_count {
+            let Some(level) = &pyramid[idx] else {
+                continue;
             };
-            let tex_bg =
-                fullscreen.create_texture_bind_group(ctx, input_view, SamplerKey::LINEAR_CLAMP);
-            record_blur_pass(
-                encoder,
-                "mani_2d_kawase_down_pass",
-                &level.view,
-                fullscreen,
-                &down_pipeline,
-                &tex_bg,
-                down_offsets[idx],
-            );
+            if idx == 0 {
+                if let Some(tex_id) = source_id {
+                    let tex_bg = fullscreen.get_or_create_texture_bind_group(
+                        ctx,
+                        tex_id,
+                        source_view,
+                        SamplerKey::LINEAR_CLAMP,
+                    );
+                    record_blur_pass(
+                        encoder,
+                        "mani_2d_kawase_down_pass",
+                        &level.view,
+                        fullscreen,
+                        &down_pipeline,
+                        &tex_bg,
+                        down_offsets[idx],
+                    );
+                } else {
+                    let tex_bg = fullscreen.create_texture_bind_group(
+                        ctx,
+                        source_view,
+                        SamplerKey::LINEAR_CLAMP,
+                    );
+                    record_blur_pass(
+                        encoder,
+                        "mani_2d_kawase_down_pass",
+                        &level.view,
+                        fullscreen,
+                        &down_pipeline,
+                        &tex_bg,
+                        down_offsets[idx],
+                    );
+                }
+            } else if let Some(prev) = &pyramid[idx - 1] {
+                let tex_bg = fullscreen.get_or_create_texture_bind_group(
+                    ctx,
+                    prev.id,
+                    &prev.view,
+                    SamplerKey::LINEAR_CLAMP,
+                );
+                record_blur_pass(
+                    encoder,
+                    "mani_2d_kawase_down_pass",
+                    &level.view,
+                    fullscreen,
+                    &down_pipeline,
+                    &tex_bg,
+                    down_offsets[idx],
+                );
+            }
         }
 
-        // Upsample chain: pyramid[n - 1] -> ... -> pyramid[0] -> target_view.
-        for (step, idx) in (0..pyramid.len()).rev().enumerate() {
-            let input_view = &pyramid[idx].view;
+        // Upsample chain: pyramid[level_count - 1] -> ... -> pyramid[0] -> target_view.
+        for (step, idx) in (0..level_count).rev().enumerate() {
+            let Some(level) = &pyramid[idx] else {
+                continue;
+            };
             let dst_view = if idx == 0 {
                 target_view
+            } else if let Some(prev) = &pyramid[idx - 1] {
+                &prev.view
             } else {
-                &pyramid[idx - 1].view
+                continue;
             };
-            let tex_bg =
-                fullscreen.create_texture_bind_group(ctx, input_view, SamplerKey::LINEAR_CLAMP);
+            let tex_bg = fullscreen.get_or_create_texture_bind_group(
+                ctx,
+                level.id,
+                &level.view,
+                SamplerKey::LINEAR_CLAMP,
+            );
             record_blur_pass(
                 encoder,
                 "mani_2d_kawase_up_pass",
@@ -262,6 +381,7 @@ fn record_blur_pass(
     tex_bg: &wgpu::BindGroup,
     uniform_offset: u32,
 ) {
+    // LoadOp::DontCare is unsafe in wgpu 24; keep safe LoadOp::Clear for opaque pyramid targets.
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
