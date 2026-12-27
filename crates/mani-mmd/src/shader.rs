@@ -33,6 +33,14 @@ $$ endif
 {$ include 'modules/geometry/morphing' $}
 {$ include 'modules/geometry/skinning' $}
 
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len_sq = dot(v, v);
+    if (len_sq > 1e-12) {
+        return v * inverseSqrt(len_sq);
+    }
+    return fallback;
+}
+
 fn mmd_tex_mul(tex_rgb: vec3<f32>, factor: vec4<f32>) -> vec3<f32> {
     let mul = tex_rgb * factor.rgb;
     return mix(vec3<f32>(1.0), mul, factor.a);
@@ -127,7 +135,7 @@ $$ endif
 
     $$ if HAS_NORMAL
         out.geometry_normal = local_normal;
-        out.normal = normalize(model_normal_matrix * local_normal);
+        out.normal = safe_normalize(model_normal_matrix * local_normal, vec3<f32>(0.0, 1.0, 0.0));
     $$ endif
 
     return out;
@@ -139,7 +147,7 @@ fn fs_main(
     @builtin(front_facing) is_front: bool,
 ) -> FragmentOutput {
     $$ if HAS_NORMAL
-    var n = normalize(varyings.normal);
+    var n = safe_normalize(varyings.normal, vec3<f32>(0.0, 1.0, 0.0));
     n = select(-n, n, is_front);
     $$ else
     let n = vec3<f32>(0.0, 1.0, 0.0);
@@ -150,8 +158,8 @@ fn fs_main(
         u_render_state.view_matrix[1].xyz,
         u_render_state.view_matrix[2].xyz,
     );
-    let vn = normalize(view_mat * n);
-    let l = normalize(-u_material.light_dir_edge_size.xyz);
+    let vn = safe_normalize(view_mat * n, vec3<f32>(0.0, 0.0, 1.0));
+    let l = safe_normalize(-u_material.light_dir_edge_size.xyz, vec3<f32>(0.0, 1.0, 0.0));
 
     var color = clamp(
         u_material.diffuse_color.rgb * u_material.light_color_pad.rgb
@@ -205,13 +213,18 @@ fn fs_main(
         u_material.specular_color_power.w > 0.0
             && any(u_material.specular_color_power.rgb > vec3<f32>(0.0))
     ) {
-        let v = normalize(u_render_state.camera_position - varyings.world_position);
-        let h = normalize(l + v);
-        let spec = pow(max(dot(n, h), 0.0), u_material.specular_color_power.w);
+        let v = safe_normalize(
+            u_render_state.camera_position - varyings.world_position,
+            vec3<f32>(0.0, 0.0, 1.0),
+        );
+        let h = safe_normalize(l + v, n);
+        let spec = pow(max(dot(n, h), 0.0), max(u_material.specular_color_power.w, 1e-4));
         color = color
             + u_material.specular_color_power.rgb * u_material.light_color_pad.rgb * spec;
     }
 
+    // Prevent NaN or negative radiance from poisoning HDR bloom mip chains.
+    color = max(color, vec3<f32>(0.0));
     return pack_fragment_output(vec4<f32>(color, alpha));
 }
 "#;
@@ -532,6 +545,54 @@ impl MmdToonMaterial {
         u.light_color_pad[0] = color.x.max(0.0);
         u.light_color_pad[1] = color.y.max(0.0);
         u.light_color_pad[2] = color.z.max(0.0);
+    }
+
+    /// Sets the diffuse RGBA color and updates alpha blending when opacity crosses the opaque threshold.
+    pub fn set_diffuse_color(&self, color: [f32; 4]) {
+        if !color.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let clamped = [
+            color[0].max(0.0),
+            color[1].max(0.0),
+            color[2].max(0.0),
+            color[3].clamp(0.0, 1.0),
+        ];
+        let publication = self.publication.write();
+        {
+            let mut u = self.uniforms.write_checked();
+            u.diffuse_color = clamped;
+        }
+        let is_transparent = clamped[3] < 0.999;
+        let next_alpha = if is_transparent {
+            AlphaMode::Blend
+        } else {
+            AlphaMode::Opaque
+        };
+        let next_depth_write = !is_transparent;
+        let settings_changed = {
+            let mut settings = self.write_settings();
+            let changed =
+                settings.alpha_mode != next_alpha || settings.depth_write != next_depth_write;
+            settings.alpha_mode = next_alpha;
+            settings.depth_write = next_depth_write;
+            changed
+        };
+        if settings_changed {
+            publication.publish_epoch(&self.version);
+        }
+    }
+
+    /// Sets the ambient RGB color (non-negative finite values).
+    pub fn set_ambient_color(&self, color: [f32; 3]) {
+        if !color.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let _publication = self.publication.write();
+        let mut u = self.uniforms.write_checked();
+        u.ambient_color_pad[0] = color[0].max(0.0);
+        u.ambient_color_pad[1] = color[1].max(0.0);
+        u.ambient_color_pad[2] = color[2].max(0.0);
     }
 
     /// Sets the directional light direction (normalized; falls back to downward if zero).
