@@ -396,15 +396,18 @@ impl BufferSizes {
         let bin_headers = BufferSize::new(binning_wgs * aligned_n_bins);
 
         // Scale bump-allocated buffers in discrete power-of-two tiers so normal UI scenes
-        // stay around ~11.5 MiB instead of reserving 165 MiB for paris-30k, while large
-        // vector scenes still step up without overflowing or churning ResourcePool sizes.
-        let (bin_shift, geom_shift, blend_shift, ptcl_shift) = if n_paths <= 2048 {
-            (17u32, 17u32, 18u32, 19u32)
+        // stay around ~25.5 MiB instead of reserving 165 MiB for paris-30k, while large
+        // screens (4K) and dense vector scenes still step up without overflowing ptcl/tiles.
+        let (bin_shift, geom_shift, blend_shift, mut ptcl_shift) = if n_paths <= 2048 {
+            (17u32, 18u32, 18u32, 21u32)
         } else if n_paths <= 8192 {
-            (18u32, 19u32, 19u32, 21u32)
+            (18u32, 19u32, 19u32, 22u32)
         } else {
             (18u32, 21u32, 20u32, 23u32)
         };
+        if n_bins > 128 && ptcl_shift < 22 {
+            ptcl_shift = 22;
+        }
         let bin_data = BufferSize::new(1 << bin_shift);
         let tiles = BufferSize::new(1 << geom_shift);
         let lines = BufferSize::new(1 << geom_shift);
