@@ -259,7 +259,7 @@ fn try_request_vulkan_dmabuf(
             &enabled_exts,
             config.required_features,
             &config.required_limits,
-            &wgpu::MemoryHints::Performance,
+            &config.memory_hints,
             family_index,
             0,
         ) {
