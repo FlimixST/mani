@@ -312,11 +312,14 @@ fn myth_geometry_converts_lh_to_rh_and_syncs_morphs_and_skeleton() -> TestResult
     let indices: &[u32] = bytemuck::cast_slice(index_bytes);
     assert_eq!(indices, &[0, 2, 1]);
 
-    // Submesh geometry shares the same underlying vertex buffer ID and sets draw_range.
+    // Submesh geometry shares the same underlying vertex buffer ID and slices its own indices.
     let mut submesh = myth_asset
         .submesh_geometry(0)
         .ok_or("missing submesh geometry")?;
-    assert_eq!(submesh.draw_range, 0..3);
+    let sub_index_attr = submesh
+        .index_attribute()
+        .ok_or("missing submesh index buffer")?;
+    assert_eq!(sub_index_attr.count, 3);
     assert_eq!(
         submesh
             .get_attribute("position")

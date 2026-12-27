@@ -24,21 +24,25 @@ pub struct MmdMythGeometry {
     pub materials: Vec<MmdToonMaterial>,
     pub scale: f32,
     base_positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
 }
 
 impl MmdMythGeometry {
-    /// Builds a [`Geometry`] view for one PMX material group sharing the underlying vertex and
-    /// index buffers without duplicating vertex data.
+    /// Builds a [`Geometry`] view for one PMX material group sharing the underlying vertex
+    /// buffers and slicing the index buffer to this submesh's triangles.
     #[must_use]
     pub fn submesh_geometry(&self, submesh_index: usize) -> Option<Geometry> {
         let submesh = self.submeshes.get(submesh_index)?;
+        let start = submesh.index_range.start as usize;
+        let end = submesh.index_range.end as usize;
+        let index_slice = self.indices.get(start..end)?;
         let mut geom = Geometry::new();
         for (name, attr) in self.geometry.attributes() {
             geom.set_attribute(name, attr.clone());
         }
-        *geom.index_attribute_mut() = self.geometry.index_attribute().cloned();
+        // myth_render draws indexed meshes from 0..index_count rather than Geometry::draw_range.
+        geom.set_indices_u32(index_slice);
         geom.topology = self.geometry.topology;
-        geom.draw_range = submesh.index_range.clone();
         geom.bounding_box = self.geometry.bounding_box;
         geom.bounding_sphere = self.geometry.bounding_sphere;
         Some(geom)
@@ -261,6 +265,7 @@ impl MmdModel {
             materials,
             scale,
             base_positions: positions,
+            indices,
         })
     }
 }
