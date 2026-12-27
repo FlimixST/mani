@@ -272,7 +272,7 @@ fn fs_main(
     alpha = alpha * tex_sample.a;
     $$ endif
 
-    if (alpha <= 0.0) {
+    if (alpha < 0.05) {
         discard;
     }
 
@@ -299,7 +299,8 @@ fn fs_main(
         vec2<f32>(0.5, 1.0 - half_lambert),
     ).rgb;
     $$ else
-    var toon_rgb = vec3<f32>(smoothstep(0.45, 0.55, half_lambert));
+    // PMX materials without a toon texture (e.g. face, eyes, skydome) expect flat unshadowed toon.
+    var toon_rgb = vec3<f32>(1.0);
     $$ endif
     toon_rgb = mmd_tex_mul(toon_rgb, u_material.toon_tint);
     toon_rgb = mmd_tex_add(toon_rgb, u_material.toon_add_tint);
