@@ -1,0 +1,21 @@
+{
+  "name": "myth-engine",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Build and validate the standalone Myth Engine Gallery and Pages redirects.",
+  "scripts": {
+    "gallery:build": "cargo xtask build-gallery --release && node scripts/check-gallery.mjs --full",
+    "gallery:check": "node scripts/check-gallery.mjs",
+    "pages:build": "node scripts/build-pages.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/panxinmiao/myth.git"
+  },
+  "author": "Pan Xinmiao",
+  "license": "MIT OR Apache-2.0",
+  "bugs": {
+    "url": "https://github.com/panxinmiao/myth/issues"
+  },
+  "homepage": "https://myth.panxinmiao.com/"
+}

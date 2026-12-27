@@ -1,0 +1,96 @@
+[package]
+name = "myth_render"
+description = "Core rendering system for the Myth engine (render graph, pipeline, GPU management)."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+myth_core      = { workspace = true }
+myth_gizmos    = { workspace = true }
+myth_resources = { workspace = true }
+myth_animation = { workspace = true }
+myth_scene     = { workspace = true }
+myth_assets    = { workspace = true }
+myth_gaussian = { workspace = true, optional = true }
+myth_terrain = { workspace = true, optional = true }
+
+wgpu = { workspace = true }
+naga = { workspace = true }
+glam = { workspace = true }
+bytemuck = { workspace = true }
+bumpalo = { workspace = true }
+flume = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+smallvec = { workspace = true }
+xxhash-rust = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }
+half = { workspace = true }
+raw-window-handle = { workspace = true }
+paste = { workspace = true }
+bitflags = { workspace = true }
+serde = { workspace = true }
+image = { workspace = true }
+uuid = { workspace = true }
+web-time = { workspace = true }
+
+# Templating for shader generation
+minijinja = { workspace = true }
+rust-embed = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rust-embed = { workspace = true, features = ["debug-embed"] }
+wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
+web-sys = { workspace = true, features = ["Location", "Navigator", "UrlSearchParams", "Window"] }
+
+[dev-dependencies]
+pollster = { workspace = true }
+rust-embed = { workspace = true, features = ["debug-embed"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rayon = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = { workspace = true }
+
+[features]
+frame_timeline = ["myth_core/frame_timeline", "myth_scene/frame_timeline"]
+# Request the in-memory driver pipeline cache when the adapter supports it.
+driver_pipeline_cache = []
+default = ["advanced_noise"]
+terrain = ["myth_assets/terrain", "dep:myth_terrain"]
+deadlock_detection = [
+    "parking_lot/deadlock_detection",
+    "myth_resources/deadlock_detection",
+    "myth_scene/deadlock_detection",
+    "myth_assets/deadlock_detection",
+]
+advanced_noise = []
+rdg_inspector = []
+rdg_bench_support = ["myth_scene/scene_bench_support"]
+parallel_animation = ["myth_scene/parallel_animation"]
+parallel_transforms = ["myth_scene/parallel_transforms"]
+debug_view = ["myth_scene/debug_view"]
+3dgs = [
+    "myth_resources/3dgs",
+    "myth_scene/3dgs",
+    "myth_assets/3dgs",
+    "dep:myth_gaussian",
+]
+3dgs-sog = ["3dgs", "myth_assets/3dgs-sog"]
+
+[lints]
+workspace = true

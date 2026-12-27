@@ -1,0 +1,308 @@
+//! Render inputs captured before the authoring publication is released.
+
+use crate::graph::asset_frame::{ExtractedAssets, RenderAssetSource};
+use crate::graph::passes::bloom::BloomSnapshot;
+use crate::graph::passes::ssss::CapturedSssProfiles;
+use crate::settings::RenderPath;
+use myth_assets::{AssetServer, TextureHandle};
+use myth_resources::buffer::{CpuBuffer, CpuBufferStamp, GpuData};
+use myth_resources::ssao::SsaoUniforms;
+use myth_resources::ssgi::{SsgiQuality, SsgiUniforms};
+use myth_resources::ssr::{SsrQuality, SsrUniforms};
+use myth_resources::texture::TextureSource;
+use myth_resources::tone_mapping::{ToneMappingMode, ToneMappingUniforms};
+use myth_scene::background::{BackgroundMode, SkyboxParamsUniforms};
+use myth_scene::world_marker::WorldMarkerBatch;
+use myth_scene::{NodeHandle, Scene, SceneFrameId, SkeletonKey};
+use rustc_hash::FxHashSet;
+use std::sync::Arc;
+
+/// Scene-authored pass inputs captured before handing the view to the renderer.
+#[derive(Clone, Default)]
+pub(crate) struct ScenePassSettings {
+    pub(crate) taa_static_candidate: bool,
+    #[cfg(feature = "3dgs")]
+    pub(crate) gaussian_pages: crate::graph::core::gaussian::GaussianSourcePages,
+    #[cfg(feature = "terrain")]
+    pub(crate) origin_epoch: u64,
+    pub(crate) sky: SkyboxParamsUniforms,
+    pub(crate) outline: Option<Arc<CapturedOutline>>,
+    pub(crate) markers: Option<Arc<Vec<WorldMarkerBatch>>>,
+    pub(crate) helpers: Option<Arc<Vec<myth_gizmos::HelperBatch>>>,
+    pub(crate) tone_mode: ToneMappingMode,
+    pub(crate) tone_uniforms: ToneMappingUniforms,
+    pub(crate) tone_lut: Option<TextureHandle>,
+    pub(crate) bloom: Option<BloomSnapshot>,
+    pub(crate) ssao: Option<Arc<CapturedUniforms<SsaoUniforms>>>,
+    pub(crate) ssss: Option<Arc<CapturedSssProfiles>>,
+    pub(crate) ssgi: Option<Arc<CapturedUniforms<SsgiUniforms, SsgiQuality>>>,
+    pub(crate) ssr: Option<Arc<CapturedUniforms<SsrUniforms, SsrQuality>>>,
+}
+
+pub(crate) struct CapturedOutline {
+    pub(crate) nodes: FxHashSet<NodeHandle>,
+    pub(crate) color: [f32; 4],
+    pub(crate) width: f32,
+    pub(crate) depth_bias: f32,
+}
+
+impl CapturedOutline {
+    fn capture(scene: &Scene) -> Option<Arc<Self>> {
+        let settings = &scene.outline;
+        if !settings.enabled || settings.targets.is_empty() {
+            return None;
+        }
+        let mut nodes = FxHashSet::default();
+        let mut pending = settings.targets.clone();
+        while let Some(handle) = pending.pop() {
+            if let Some(node) = scene.node(handle)
+                && nodes.insert(handle)
+            {
+                pending.extend_from_slice(node.children());
+            }
+        }
+        Some(Arc::new(Self {
+            nodes,
+            color: settings.color,
+            width: settings.width,
+            depth_bias: settings.depth_bias,
+        }))
+    }
+}
+
+pub(crate) struct CapturedUniforms<U, Q = ()> {
+    pub(crate) uniforms: U,
+    pub(crate) stamp: CpuBufferStamp,
+    pub(crate) quality: Q,
+}
+
+impl<U: GpuData + Copy, Q> CapturedUniforms<U, Q> {
+    fn capture(buffer: &CpuBuffer<U>, quality: Q) -> Arc<Self> {
+        let (stamp, uniforms) = buffer.read_stamped();
+        Arc::new(Self {
+            uniforms: *uniforms,
+            stamp,
+            quality,
+        })
+    }
+}
+
+impl ScenePassSettings {
+    pub(crate) fn view_textures(&self, scene: &Scene) -> impl Iterator<Item = TextureHandle> + '_ {
+        let sky = match scene.background.mode {
+            BackgroundMode::Texture {
+                source: TextureSource::Asset(handle),
+                ..
+            } => Some(handle),
+            _ => None,
+        };
+        self.tone_lut
+            .into_iter()
+            .chain(sky)
+            .chain(
+                environment_sources(scene)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(asset_handle),
+            )
+            .chain(
+                self.markers
+                    .iter()
+                    .flat_map(|batches| batches.iter())
+                    .filter(|batch| batch.enabled)
+                    .filter_map(|batch| batch.atlas),
+            )
+    }
+
+    pub(crate) fn capture(scene: &Scene, assets: &AssetServer, path: RenderPath) -> Self {
+        let mut settings = Self {
+            outline: CapturedOutline::capture(scene),
+            markers: scene.published_world_marker_batches(),
+            helpers: scene.published_helper_batches(),
+            #[cfg(feature = "terrain")]
+            origin_epoch: scene.world_origin().epoch,
+            ..Self::default()
+        };
+        if matches!(
+            scene.background.mode,
+            BackgroundMode::Gradient { .. } | BackgroundMode::Texture { .. }
+        ) {
+            settings.sky = *scene.background.uniforms.read();
+        }
+        if path.supports_post_processing() {
+            settings.taa_static_candidate =
+                crate::graph::passes::taa_stability::static_candidate(scene);
+            #[cfg(feature = "3dgs")]
+            {
+                settings.gaussian_pages =
+                    crate::graph::core::gaussian::GaussianSourcePages::capture(scene, assets);
+            }
+            settings.tone_mode = scene.tone_mapping.mode;
+            settings.tone_uniforms = *scene.tone_mapping.uniforms.read();
+            settings.tone_lut = scene.tone_mapping.lut_texture;
+            settings.bloom = scene
+                .bloom
+                .enabled
+                .then(|| BloomSnapshot::from(&scene.bloom));
+            settings.ssao = scene
+                .ssao
+                .enabled
+                .then(|| CapturedUniforms::capture(&scene.ssao.uniforms, ()));
+            settings.ssss = scene
+                .ssss
+                .enabled
+                .then(|| Arc::new(CapturedSssProfiles::capture(&assets.sss_registry)));
+            settings.ssgi = scene
+                .ssgi
+                .enabled
+                .then(|| CapturedUniforms::capture(&scene.ssgi.uniforms, scene.ssgi.quality()));
+            settings.ssr = scene
+                .ssr
+                .enabled
+                .then(|| CapturedUniforms::capture(&scene.ssr.uniforms, scene.ssr.quality()));
+        }
+        settings
+    }
+
+    /// A native packet can be captured before its receiving device and camera are known.
+    pub(crate) fn for_view(mut self, path: RenderPath, msaa_samples: u32) -> Self {
+        let post_processing = path.supports_post_processing();
+        if !post_processing {
+            self.bloom = None;
+            self.ssao = None;
+            self.ssss = None;
+            self.tone_lut = None;
+        }
+        if !post_processing || msaa_samples > 1 {
+            self.ssgi = None;
+            self.ssr = None;
+        }
+        self
+    }
+}
+
+fn environment_sources(scene: &Scene) -> [Option<TextureSource>; 2] {
+    match &scene.background.mode {
+        BackgroundMode::Procedural(sky) => [sky.moon_albedo_texture, sky.starbox_texture],
+        _ => [scene.environment.source_env_map().copied(), None],
+    }
+}
+
+fn asset_handle(source: TextureSource) -> Option<TextureHandle> {
+    match source {
+        TextureSource::Asset(handle) => Some(handle),
+        TextureSource::Attachment(..) => None,
+    }
+}
+
+/// Selected assets and pass settings for one independently extracted view.
+pub struct SceneInput {
+    local_graph: bool,
+    #[cfg(feature = "terrain")]
+    pub(crate) terrain_demand: Option<Arc<crate::terrain::TerrainOwners>>,
+    id: SceneFrameId,
+    settings: ScenePassSettings,
+    assets: Arc<ExtractedAssets>,
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub(crate) terrain: Option<Box<crate::terrain::ResidentTerrainView>>,
+    owned_skeleton_membership: Option<Arc<FxHashSet<SkeletonKey>>>,
+}
+
+impl SceneInput {
+    #[cfg(feature = "terrain")]
+    pub(crate) fn origin_token(&self) -> myth_scene::OriginToken {
+        myth_scene::OriginToken {
+            scene_id: self.id.scene_id(),
+            epoch: self.settings.origin_epoch,
+        }
+    }
+
+    pub(crate) fn assets(&self) -> &ExtractedAssets {
+        &self.assets
+    }
+
+    #[must_use]
+    pub fn frame_id(&self) -> SceneFrameId {
+        self.id
+    }
+
+    pub(crate) fn validate(scene: &Scene) -> Result<(), String> {
+        if matches!(
+            scene.background.mode,
+            BackgroundMode::Texture {
+                source: TextureSource::Attachment(..),
+                ..
+            }
+        ) || environment_sources(scene)
+            .into_iter()
+            .flatten()
+            .any(|source| matches!(source, TextureSource::Attachment(..)))
+        {
+            return Err(
+                "attachment-backed sky and environment textures require the owning renderer's live view"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn new(
+        id: SceneFrameId,
+        settings: ScenePassSettings,
+        assets: impl Into<Arc<ExtractedAssets>>,
+    ) -> Self {
+        Self {
+            local_graph: false,
+            #[cfg(feature = "terrain")]
+            terrain_demand: None,
+            id,
+            settings,
+            assets: assets.into(),
+            #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+            terrain: None,
+            owned_skeleton_membership: None,
+        }
+    }
+
+    #[cfg(all(feature = "terrain", not(target_arch = "wasm32")))]
+    pub(crate) fn with_resident_terrain(
+        mut self,
+        terrain: Option<Box<crate::terrain::ResidentTerrainView>>,
+    ) -> Self {
+        self.terrain = terrain;
+        self
+    }
+
+    pub(crate) fn with_owned_skeleton_membership(
+        mut self,
+        membership: Arc<FxHashSet<SkeletonKey>>,
+    ) -> Self {
+        self.owned_skeleton_membership = Some(membership);
+        self
+    }
+}
+
+impl SceneInput {
+    pub(crate) fn for_local_graph(mut self) -> Self {
+        self.local_graph = true;
+        self
+    }
+
+    pub(crate) fn frame_assets<'a>(&'a self, namespace: &'a AssetServer) -> RenderAssetSource<'a> {
+        if self.local_graph {
+            RenderAssetSource::Local(&self.assets, namespace)
+        } else {
+            RenderAssetSource::Extracted(&self.assets)
+        }
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.id.scene_id()
+    }
+    pub(crate) fn take_pass_settings(&mut self) -> ScenePassSettings {
+        std::mem::take(&mut self.settings)
+    }
+    pub(crate) fn owned_skeleton_membership(&self) -> Option<&Arc<FxHashSet<SkeletonKey>>> {
+        self.owned_skeleton_membership.as_ref()
+    }
+}

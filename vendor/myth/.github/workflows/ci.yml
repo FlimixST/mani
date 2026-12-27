@@ -1,0 +1,234 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_candidate:
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 1. Linting and documentation checks
+  lint:
+    name: Lint & Doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Install minimum supported Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.92.0'
+          components: clippy
+        
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --locked -- -D warnings
+
+      - name: Clippy Gaussian SOG feature path
+        run: cargo clippy --locked -p myth_assets --no-default-features --features 3dgs-sog,http --tests -- -D warnings
+
+      - name: Check Gaussian performance trace parser
+        run: pwsh -NoProfile -File scripts/compare-gaussian-runtime.ps1 -ParserSelfTest
+
+      - name: Doc Check
+        run: cargo doc --locked --no-deps
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build both Pages compatibility modes without publishing
+        run: |
+          npm run pages:build -- --origin https://example.invalid --out "$RUNNER_TEMP/pages"
+          npm run pages:build -- --origin https://example.invalid --out "$RUNNER_TEMP/redirects" --gallery-redirect
+
+  gallery:
+    uses: ./.github/workflows/gallery.yml
+    permissions:
+      contents: read
+
+  # Exercise the Linux baseline for PRs and add Windows and macOS for candidates.
+  test-matrix:
+    name: Test on ${{ matrix.os }}
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    env:
+      # The default Cargo test build links the integration tests and examples.
+      # Keep those binaries small enough for the hosted runners.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.release_candidate && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # Install Linux dependencies: LLVM, Clang, and Xvfb (for headless rendering context)
+      - name: Install Linux Dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y llvm clang libvulkan1 xvfb mesa-vulkan-drivers
+
+      - name: Install WARP for Windows DX12 tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'microsoft.direct3d.warp.1.0.22.zip'
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/1.0.22/microsoft.direct3d.warp.1.0.22.nupkg' -OutFile $package -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $package).Hash -ne 'AFC058F4D1066EDC4231A38F3AB3592B1930F7287D4AC700E6A056E0874BB0BE') {
+            throw 'Unexpected Microsoft.Direct3D.WARP 1.0.22 package hash'
+          }
+          $member = 'build/native/bin/x64/d3d10warp.dll'
+          tar.exe -xf $package -C $env:RUNNER_TEMP $member
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $warp = Get-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $member) -ErrorAction Stop
+
+          # DX12 loads app-local WARP beside the executable. Cargo reports the
+          # actual binary paths even when the target directory layout changes.
+          $dirs = cargo test --locked --no-run --message-format=json-render-diagnostics |
+            ConvertFrom-Json | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            ForEach-Object { Split-Path -LiteralPath $_.executable } | Sort-Object -Unique
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $dirs) { throw 'Cargo reported no test executables' }
+          foreach ($dir in $dirs) {
+            Copy-Item -LiteralPath $warp.FullName -Destination $dir -Force
+            Write-Host "Installed WARP 1.0.22 ($($warp.VersionInfo.FileVersion)) in $dir"
+          }
+          'WGPU_BACKEND=dx12' >> $env:GITHUB_ENV
+
+      # Run tests: wrap with xvfb-run on Linux for headless environment, direct run on other platforms
+      - name: Run tests
+        env:
+          # The headless tests create independent devices on the same adapter.
+          RUST_TEST_THREADS: '1'
+          RUST_BACKTRACE: '1'
+          RUST_TEST_NOCAPTURE: '1'
+        run: |
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            xvfb-run --auto-servernum cargo test --locked
+          else
+            cargo test --locked
+          fi
+        shell: bash
+
+      - name: Run Gaussian SOG v2 conformance
+        if: inputs.release_candidate
+        run: cargo test --locked -p myth_assets --no-default-features --features 3dgs-sog
+
+      - name: Run native parallel scene and frame worker tests
+        if: inputs.release_candidate
+        env:
+          RAYON_NUM_THREADS: '2'
+        run: |
+          cargo test --locked -p myth_scene --features parallel_animation,parallel_transforms --lib --test parallel_transforms
+          cargo test --locked -p myth_render --features rdg_bench_support,parallel_animation,parallel_transforms --lib native_pipeline
+
+      # The Python bindings have their own workspace and are not covered by
+      # checks or tests run against the root Cargo workspace.
+      - name: Check Python bindings
+        run: cargo check --locked --manifest-path bindings/python/Cargo.toml --target-dir target --all-targets --all-features
+
+      - name: Run MGS codec and runtime conformance
+        if: inputs.release_candidate
+        run: |
+          cargo test --locked -p myth_gaussian --test codebook_q16_page_rans_target_matrix
+          cargo test --locked -p myth_gaussian --test codebook_q16_table_rans_target_matrix
+          cargo test --locked -p myth_gaussian --test mgs_1_0_fc_target_matrix
+          cargo test --locked -p myth_assets --no-default-features --features 3dgs --lib mgs::tests::
+          cargo test --locked -p myth_assets --no-default-features --features 3dgs,http --lib packed_http_bootstrap_retries_service_unavailable
+        shell: bash
+
+      - name: Run Gaussian runtime policy test
+        if: inputs.release_candidate
+        run: cargo test --locked -p myth_app --no-default-features --features 3dgs-sog --lib gaussian_runtime::tests
+
+      - name: Run MGS-only Gaussian runtime policy test
+        if: inputs.release_candidate
+        run: cargo test --locked -p myth_app --no-default-features --features 3dgs --lib gaussian_runtime::tests
+
+      - name: Check candidate SDK, Terrain, and Scene IO
+        if: inputs.release_candidate
+        shell: bash
+        run: |
+          cargo check --locked -p myth-engine --all-features
+          cargo test --locked -p myth_terrain --tests
+          cargo test --locked -p myth_scene_io --features gltf,terrain,3dgs
+
+      - name: Build candidate Windows Editor
+        if: inputs.release_candidate && runner.os == 'Windows'
+        run: cargo build --locked --release -p myth_editor
+
+      - name: Upload candidate Windows Editor executable
+        if: inputs.release_candidate && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-editor-windows-x64
+          path: target/release/myth_editor.exe
+          if-no-files-found: error
+
+  # 3. WASM Environment Check
+  check-wasm:
+    name: Check WASM
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Install Rust (with wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # Install LLVM toolchain specifically for the WASM target
+      - name: Install LLVM Toolchain
+        run: sudo apt-get update && sudo apt-get install -y llvm clang
+
+      - name: Install wasm-bindgen test runner
+        if: inputs.release_candidate
+        uses: jetli/wasm-bindgen-action@v0.2.0
+        with:
+          version: 0.2.121
+
+      - name: Execute MGS codec conformance on Node/WASM
+        if: inputs.release_candidate
+        run: |
+          cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test codebook_q16_page_rans_target_matrix
+          cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test codebook_q16_table_rans_target_matrix
+          cargo test --locked -p myth_gaussian --target wasm32-unknown-unknown --test mgs_1_0_fc_target_matrix
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+
+      - name: Execute MGS runtime Resource decode on Node/WASM
+        if: inputs.release_candidate
+        run: cargo test --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs --lib
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+
+      - name: Check WASM with Meshopt Feature
+        run: cargo check --target wasm32-unknown-unknown --features gltf-meshopt,parallel_animation,parallel_transforms
+
+      - name: Check Gaussian asset loaders on WASM
+        if: inputs.release_candidate
+        run: cargo check --locked -p myth_assets --target wasm32-unknown-unknown --no-default-features --features 3dgs-npz,3dgs-spz,3dgs-sog,http
+
+      - name: Check Gaussian viewer runtime API on WASM
+        if: inputs.release_candidate
+        run: cargo check --locked --target wasm32-unknown-unknown --example gaussian_splatting_viewer --no-default-features --features winit,http,3dgs-full

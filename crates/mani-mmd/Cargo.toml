@@ -1,6 +1,6 @@
 [package]
 name = "mani-mmd"
-description = "Optional MMD (PMX/VMD/VPD) loader, SDEF, toon shader, and physics bridge for mani"
+description = "Optional MMD (PMX/VMD/VPD) runtime, toon shader, and Bullet physics wrapper for mani"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,19 +9,13 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["world-sync"]
-world-sync = ["dep:mani-physics"]
-
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
-mani-anim.workspace = true
-mani-core.workspace = true
 mani-gpu.workspace = true
-mani-physics = { workspace = true, optional = true }
 mani-shader.workspace = true
-mmd-anim-physics-bullet.workspace = true
-rmmd.workspace = true
+mmd-anim-format = "0.5.9"
+mmd-anim-physics-bullet = { workspace = true, features = ["pmx-format", "runtime"] }
+mmd-anim-runtime = "0.5.9"
 thiserror.workspace = true
 wgpu.workspace = true

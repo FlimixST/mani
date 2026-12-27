@@ -1,0 +1,67 @@
+[package]
+name = "myth_app"
+description = "Application framework and windowing integration for the Myth engine."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+myth_core      = { workspace = true }
+myth_resources = { workspace = true }
+myth_animation = { workspace = true }
+myth_scene     = { workspace = true }
+myth_assets    = { workspace = true }
+myth_render    = { workspace = true }
+myth_terrain   = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+glam = { workspace = true }
+bitflags = { workspace = true }
+log = { workspace = true }
+raw-window-handle = { workspace = true }
+pollster = { workspace = true }
+env_logger = { workspace = true }
+
+# Optional
+winit = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true , features = [
+    "Document", "Window", "Element", "DomTokenList", "HtmlCanvasElement", "HtmlInputElement",
+    "Location", "Request", "RequestInit", "RequestMode", "Response", "Headers",
+    "File", "FileList", "FileReader", "Blob", "ProgressEvent", "console",
+    "UrlSearchParams", "Event", "EventTarget", "VisibilityState",
+]}
+web-time = { workspace = true }
+console_error_panic_hook = { workspace = true }
+console_log = { workspace = true }
+getrandom = { workspace = true }
+
+[features]
+frame_timeline = ["myth_core/frame_timeline", "myth_scene/frame_timeline", "myth_render/frame_timeline"]
+default = []
+winit = ["dep:winit"]
+advanced_noise = ["myth_render/advanced_noise"]
+terrain = ["myth_assets/terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_render/terrain", "dep:myth_terrain", "dep:serde", "dep:serde_json", "dep:uuid"]
+3dgs = [
+    "myth_resources/3dgs",
+    "myth_scene/3dgs",
+    "myth_assets/3dgs",
+    "myth_render/3dgs",
+]
+3dgs-sog = ["3dgs", "myth_assets/3dgs-sog", "myth_render/3dgs-sog"]
+3dgs-voxel = ["3dgs", "myth_resources/3dgs-voxel"]
+
+[lints]
+workspace = true

@@ -1,0 +1,49 @@
+[package]
+name = "myth_resources"
+description = "GPU resource definitions and data structures for the Myth engine."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+myth_core = { workspace = true }
+myth_gaussian = { workspace = true, optional = true }
+myth_terrain = { workspace = true, optional = true }
+myth_macros = { workspace = true }
+
+wgpu = { workspace = true }
+glam = { workspace = true }
+bytemuck = { workspace = true }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+bitflags = { workspace = true }
+smallvec = { workspace = true }
+half = { workspace = true }
+serde = { workspace = true }
+paste = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `rand` 0.10 delegates entropy to getrandom 0.4. WebAssembly consumers may
+# build this crate directly, without myth_app's target dependencies to unify
+# the required browser backend feature.
+getrandom = { workspace = true }
+
+[features]
+default = []
+terrain = ["dep:myth_terrain"]
+deadlock_detection = ["parking_lot/deadlock_detection"]
+3dgs = ["dep:myth_gaussian"]
+3dgs-voxel = ["3dgs"]
+
+[lints]
+workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "myth_core"
+description = "Core utilities and foundational types for the Myth engine."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+glam = { workspace = true }
+slotmap = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+lasso = { workspace = true }
+rustversion = "1.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+lasso = { workspace = true, features = ["multi-threaded"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+talc = { version = "=5.1.1", default-features = false, optional = true }
+
+[features]
+frame_timeline = []
+default = []
+wasm-allocator = ["dep:talc"]
+
+[lints]
+workspace = true

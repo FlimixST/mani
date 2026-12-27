@@ -1,0 +1,49 @@
+[package]
+name = "myth_scene"
+description = "Hierarchical scene graph for the Myth engine."
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+myth_core      = { workspace = true }
+myth_gizmos    = { workspace = true }
+myth_resources = { workspace = true }
+myth_animation = { workspace = true }
+
+glam = { workspace = true }
+slotmap = { workspace = true }
+uuid = { workspace = true }
+log = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
+bitflags = { workspace = true }
+parking_lot = { workspace = true }
+rustc-hash = { workspace = true }
+web-time = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true, optional = true }
+
+[features]
+frame_timeline = ["myth_core/frame_timeline"]
+default = []
+scene_bench_support = ["dep:web-time"]
+parallel_animation = ["myth_animation/parallel_animation"]
+parallel_transforms = ["dep:rayon"]
+terrain = ["myth_resources/terrain"]
+deadlock_detection = [
+    "parking_lot/deadlock_detection",
+    "myth_resources/deadlock_detection",
+]
+debug_view = []
+3dgs = []
+
+[lints]
+workspace = true

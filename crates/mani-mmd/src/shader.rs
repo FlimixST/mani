@@ -3,8 +3,7 @@ use glam::Vec3;
 use mani_gpu::BlendMode;
 use mani_shader::{Material, ShaderId, ShaderRegistry, TextureSlot};
 
-use crate::morphs::MmdMaterialOverride;
-use crate::pmx::{MmdMaterial, MmdSphereMode};
+use crate::model::{MmdMaterial, MmdMaterialOverride, MmdSphereMode};
 
 /// Registry module and shader name for MMD toon shading.
 pub const SHADER_MMD_TOON: &str = "mani::mmd_toon";

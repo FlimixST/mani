@@ -1,0 +1,37 @@
+[workspace]
+
+[package]
+name = "myth-py"
+version = "0.4.0"
+edition = "2024"
+
+[lib]
+name = "myth_binding"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28.1", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
+# Standalone / CI: use the git dependency instead:
+myth_engine = { path = "../../", package = "myth-engine", features = ["3dgs", "gltf-meshopt", "scene-io", "terrain"] }
+
+slotmap = "1"
+raw-window-handle = "0.6"
+pollster = "0.4"
+bytemuck = { version = "1.25", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11.10"
+parking_lot = "0.12"
+tokio = { version = "1.52.3", default-features = false, features = ["rt"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11-dl = "2.21"
+x11rb = { version = "0.13", features = ["dl-libxcb"] }
+
+# [patch."https://github.com/panxinmiao/myth.git"]
+# myth-engine = { path = "../../" }
+
+[features]
+default = ["3dgs-npz", "3dgs-spz", "3dgs-sog"]
+3dgs-npz = ["myth_engine/3dgs-npz"]
+3dgs-spz = ["myth_engine/3dgs-spz"]
+3dgs-sog = ["myth_engine/3dgs-sog"]

@@ -1,38 +1,23 @@
 use thiserror::Error;
 
-/// Errors returned by `mani-mmd` loading, conversion, shader, and physics operations.
+/// Errors returned by `mani-mmd` loading, animation, physics, and shader operations.
 #[derive(Debug, Error)]
 pub enum MmdError {
-    #[error("failed to load PMX file: {0}")]
-    PmxLoad(#[from] rmmd::pmx::LoadError),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
 
-    #[error("failed to parse PMX data: {0}")]
-    PmxParse(#[from] rmmd::pmx::ParseError),
+    #[error("failed to import MMD asset: {0}")]
+    Import(#[from] mmd_anim_format::error::ImportError),
 
-    #[error("failed to load VMD file: {0}")]
-    VmdLoad(#[from] rmmd::vmd::LoadError),
-
-    #[error("failed to parse VMD data: {0}")]
-    VmdParse(#[from] rmmd::vmd::ParseError),
-
-    #[error("failed to load VPD file: {0}")]
-    VpdLoad(#[from] rmmd::vpd::LoadError),
-
-    #[error("failed to parse VPD data: {0}")]
-    VpdParse(#[from] rmmd::vpd::ParseError),
-
-    #[error("animation conversion error: {0}")]
-    Anim(#[from] mani_anim::AnimError),
+    #[error("failed to bind VMD clip to model: {0}")]
+    VmdClipBuild(#[from] mmd_anim_format::VmdClipBuildError),
 
     #[error("bullet physics error: {0}")]
-    Physics(String),
+    Bullet(#[from] mmd_anim_physics_bullet::BulletError),
+
+    #[error("failed to build bullet physics world: {0}")]
+    PhysicsBuild(String),
 
     #[error("shader error: {0}")]
     Shader(#[from] mani_shader::ShaderError),
-
-    #[error("index overflow while converting {context}")]
-    IndexOverflow { context: &'static str },
-
-    #[error("invalid MMD model data: {detail}")]
-    InvalidModel { detail: String },
 }

@@ -1,0 +1,38 @@
+[package]
+name = "myth_dev_utils"
+description = "Internal developer-facing utilities for Myth examples and apps."
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+myth_app = { workspace = true }
+myth_core = { workspace = true }
+myth_assets = { workspace = true }
+myth_render = { workspace = true }
+myth_scene = { workspace = true }
+bytemuck = { workspace = true }
+glam = { workspace = true }
+
+egui = { workspace = true }
+half = { workspace = true }
+winit = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { workspace = true }
+
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
+web-time = { workspace = true }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lut_baker"
+path = "src/lut_baker.rs"

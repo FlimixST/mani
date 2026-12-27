@@ -1,0 +1,422 @@
+# =============================================================================
+# Myth Engine — Cargo Workspace Root
+# =============================================================================
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/myth_core",
+    "crates/myth_gizmos",
+    "crates/myth_egui",
+    "crates/myth_dev_utils",
+    "crates/myth_macros",
+    "crates/myth_resources",
+    "crates/myth_animation",
+    "crates/myth_scene",
+    "crates/myth_scene_io",
+    "crates/myth_project",
+    "crates/myth_assets",
+    "crates/myth_gaussian",
+    "crates/myth_terrain",
+    "crates/myth_render",
+    "crates/myth_app",
+    "xtask",
+]
+
+# =============================================================================
+# Workspace-wide package properties
+# =============================================================================
+
+[workspace.package]
+version = "0.4.0"
+rust-version = "1.92"
+edition = "2024"
+authors = ["Pan Xinmiao <pan_xinmiao@163.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/panxinmiao/myth"
+homepage = "https://myth.panxinmiao.com/"
+keywords = ["3d", "gamedev", "wgpu", "webgpu", "graphics"]
+categories = ["game-development", "graphics", "rendering::engine"]                                                                                             
+
+# =============================================================================
+# Workspace-wide dependency versions
+# =============================================================================
+
+[workspace.dependencies]
+# Internal crates
+myth           = { package = "myth-engine", path = ".", version = "0.4.0" }
+myth_core      = { path = "crates/myth_core", version = "0.4.0" }
+myth_gizmos    = { path = "crates/myth_gizmos", version = "0.4.0" }
+myth_egui      = { path = "crates/myth_egui", version = "0.4.0" }
+myth_dev_utils = { path = "crates/myth_dev_utils", version = "0.4.0" }
+myth_macros    = { path = "crates/myth_macros", version = "0.4.0" }
+myth_resources = { path = "crates/myth_resources", version = "0.4.0" }
+myth_animation = { path = "crates/myth_animation", version = "0.4.0" }
+myth_scene     = { path = "crates/myth_scene", version = "0.4.0" }
+myth_scene_io  = { path = "crates/myth_scene_io", version = "0.4.0" }
+myth_project   = { path = "crates/myth_project", version = "0.4.0" }
+myth_assets    = { path = "crates/myth_assets", version = "0.4.0" }
+myth_gaussian = { path = "crates/myth_gaussian", version = "0.4.0" }
+myth_terrain = { path = "crates/myth_terrain", version = "0.4.0" }
+myth_render    = { path = "crates/myth_render", version = "0.4.0", default-features = false }
+myth_app       = { path = "crates/myth_app", version = "0.4.0" }
+
+# Graphics and Math
+wgpu = { version = "29.0.4", features = ["wgsl"] }
+naga = { version = "29.0.4", features = ["wgsl-in"] }
+glam = { version = "0.32.1", features = ["bytemuck"] }
+bumpalo = "3.20.2"
+bytemuck = { version = "1.25", features = ["derive", "min_const_generics"] }
+rand = "0.10.1"
+
+# Windowing and Input
+winit = { version = "0.30.13" }
+raw-window-handle = "0.6"
+
+# Resources and Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zmij = "=1.0.21"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr", "exr", "webp"] }
+gltf = { version = "1.4.2", package = "myth-gltf", features = [
+    "extensions", "KHR_materials_pbrSpecularGlossiness",
+    "KHR_materials_specular", "KHR_materials_emissive_strength", "EXT_texture_webp",
+    "KHR_materials_ior", "KHR_texture_transform", "allow_empty_animation_target_node",
+    "EXT_meshopt_compression", "KHR_mesh_quantization",
+] }
+base64 = "0.22"
+
+# Meshopt Compression (for glTF EXT_meshopt_compression)
+meshopt = { version = "0.6" }
+
+# Networking (HTTP)
+ureq = "3.3.0"
+url = "2.5"
+
+# Utilities
+thiserror = "2.0"
+log = "0.4"
+env_logger = "0.11.10"
+pollster = "0.4"
+paste = "1.0"
+uuid = { version = "1.23.1", features = ["v4", "v5", "fast-rng", "macro-diagnostics", "js"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+slotmap = { version = "1.1.1", features = ["serde"] }
+smallvec = "1.15"
+half = "2.7"
+sha2 = "0.10.9"
+# Exact because Gaussian offline content identity freezes this scalar math implementation.
+# `unstable-public-internals` lets the versioned reference-math facade select
+# libm's generic software sqrt explicitly without disabling architecture paths
+# for unrelated workspace users through Cargo feature unification.
+libm = { version = "=0.2.16", default-features = false, features = ["unstable-public-internals"] }
+rustc-hash = "2.1.2"
+rayon = "1.12"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+# Exact because deterministic MGS cook recipes record the encoder crate version.
+zstd = { version = "=0.13.3", default-features = false }
+lasso = "0.7"
+parking_lot = "0.12"
+futures = "0.3.32"
+bitflags = "2.11.1"
+flume = "0.12.0"
+
+# Templating
+minijinja = { version = "2.19.0", features = ["loader", "custom_syntax"] }
+rust-embed = "8.11.0"
+
+# WASM
+wasm-bindgen = "0.2.121"
+wasm-bindgen-futures = "0.4.71"
+web-sys = "0.3.98"
+js-sys = "0.3.98"
+web-time = "1.1"
+console_error_panic_hook = "0.1.7"
+console_log = "1.0"
+getrandom = { version = "0.4.2", features = ["wasm_js"] }
+
+# Async runtime
+tokio = { version = "1.52.3", default-features = false }
+
+# Dev / Test / Bench
+anyhow = "1.0.102"
+rfd = "0.17.2"
+criterion = { version = "0.8.2", default-features = false, features = ["html_reports"] }
+wasm-bindgen-test = "0.3.71"
+
+# Egui
+egui = "0.34.2"
+egui-winit = { version = "0.34.2", default-features = false }
+epaint = { version = "0.34.2", features = ["bytemuck"] }
+
+# Shared lint configuration
+[workspace.lints.rust]
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Graphics engine exceptions
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_arguments = "allow"
+doc_markdown = "allow"
+too_many_lines = "allow"
+ref_as_ptr = "allow"
+
+# =============================================================================
+# Umbrella Crate — `myth`
+# =============================================================================
+
+[package]
+name = "myth-engine"
+description = "A developer-friendly, high-performance 3D rendering engine written in Rust."
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+exclude = [
+    "examples/assets/*",
+    "docs/*",
+    ".github/*",
+    ".gitignore",
+    ".vscode/*",
+    "/AGENTS.md",
+    "/Agents.md",
+]
+
+[lib]
+name = "myth"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+myth_core      = { workspace = true }
+myth_gizmos    = { workspace = true }
+myth_macros    = { workspace = true }
+myth_resources = { workspace = true }
+myth_animation = { workspace = true }
+myth_scene     = { workspace = true }
+myth_scene_io  = { workspace = true, optional = true }
+myth_assets    = { workspace = true }
+myth_gaussian = { workspace = true, optional = true }
+myth_terrain = { workspace = true, optional = true }
+myth_render    = { workspace = true }
+myth_app       = { workspace = true }
+myth_egui      = { workspace = true, optional = true }
+
+glam = { workspace = true }
+log  = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+env_logger = { workspace = true }
+image = { workspace = true }
+myth_egui = { workspace = true }
+myth_dev_utils = { workspace = true }
+pollster = { workspace = true }
+rfd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rustc-hash = { workspace = true }
+slotmap = { workspace = true }
+uuid = { workspace = true }
+bytemuck = { workspace = true }
+parking_lot = { workspace = true }
+half = { workspace = true }
+sha2 = { workspace = true }
+winit = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = { workspace = true, features = ["html_reports"] }
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros"] }
+wgpu = { workspace = true }
+zip = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = { workspace = true }
+criterion = { workspace = true, default-features = false }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+console_error_panic_hook = { workspace = true }
+console_log = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync", "rt", "time"] }
+wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "EventTarget", "DomTokenList", "HtmlCanvasElement", "Location", "UrlSearchParams"] }
+
+[[bench]]
+name = "render_graph_bench"
+harness = false
+
+[[bench]]
+name = "rdg_draw_demand_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
+name = "rdg_allocation_probe"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
+name = "rdg_bind_group_key_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
+name = "rdg_diagnostics_ab"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
+name = "rdg_material_scene_cpu_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
+name = "rdg_morph_cpu_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
+name = "rdg_gpu_driven_policy_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[bench]]
+name = "rdg_render_world_bench"
+harness = false
+required-features = ["rdg_bench_support"]
+
+[[example]]
+name = "terrain_streaming"
+required-features = ["terrain", "winit"]
+
+[[example]]
+name = "terrain_world"
+required-features = ["terrain", "winit"]
+
+[[example]]
+name = "terrain_ecosystem"
+required-features = ["terrain", "winit"]
+
+[[example]]
+name = "terrain_scale"
+required-features = ["terrain", "winit"]
+
+[[example]]
+name = "terrain_showcase"
+required-features = ["terrain", "winit", "gltf"]
+
+[[example]]
+name = "gaussian_splatting"
+required-features = ["3dgs-npz"]
+
+[[example]]
+name = "gaussian_splatting_mixed"
+required-features = ["3dgs-npz"]
+
+[[example]]
+name = "gaussian_splatting_viewer"
+required-features = ["3dgs-npz", "3dgs-spz", "3dgs-sog", "3dgs-voxel"]
+
+[[example]]
+name = "gaussian_lod_streaming"
+required-features = ["3dgs", "3dgs-sog"]
+
+[[example]]
+name = "gaussian_reveal_gallery"
+required-features = ["3dgs-npz", "3dgs-spz", "3dgs-sog"]
+
+[[example]]
+name = "gaussian_cinematic_reveal"
+required-features = ["3dgs-sog"]
+
+[[example]]
+name = "gaussian_recomposition"
+required-features = ["3dgs"]
+
+[[example]]
+name = "gaussian_lighting"
+required-features = ["winit", "http", "3dgs"]
+
+[[example]]
+name = "gaussian_lego_lighting"
+required-features = ["winit", "http", "3dgs-npz"]
+
+[features]
+# Gate hot-path probes at the call site, including argument evaluation and probe-only state.
+# Compile the native diagnostic probes. Recording also requires MYTH_FRAME_TIMELINE.
+frame_timeline = ["myth_app/frame_timeline", "myth_core/frame_timeline", "myth_render/frame_timeline", "myth_scene/frame_timeline"]
+# Request the in-memory driver pipeline cache when the adapter supports it.
+driver_pipeline_cache = ["myth_render/driver_pipeline_cache"]
+default = ["winit", "gltf", "http", "advanced_noise"]
+wasm-allocator = ["myth_core/wasm-allocator"]
+deadlock_detection = [
+    "myth_resources/deadlock_detection",
+    "myth_scene/deadlock_detection",
+    "myth_assets/deadlock_detection",
+    "myth_render/deadlock_detection",
+]
+winit = ["myth_app/winit"]
+gltf = ["myth_assets/gltf", "myth_scene_io?/gltf"]
+scene-io = ["dep:myth_scene_io"]
+terrain = ["dep:myth_terrain", "myth_resources/terrain", "myth_scene/terrain", "myth_assets/terrain", "myth_render/terrain", "myth_app/terrain", "myth_scene_io?/terrain"]
+3dgs = [
+    "myth_scene_io?/3dgs",
+    "dep:myth_gaussian",
+    "myth_resources/3dgs",
+    "myth_scene/3dgs",
+    "myth_assets/3dgs",
+    "myth_render/3dgs",
+    "myth_app/3dgs",
+]
+3dgs-npz = ["3dgs", "myth_assets/3dgs-npz"]
+3dgs-spz = ["3dgs", "myth_assets/3dgs-spz"]
+3dgs-sog = [
+    "3dgs",
+    "myth_assets/3dgs-sog",
+    "myth_render/3dgs-sog",
+    "myth_app/3dgs-sog",
+]
+3dgs-voxel = ["3dgs", "myth_resources/3dgs-voxel", "myth_assets/3dgs-voxel", "myth_app/3dgs-voxel"]
+3dgs-full = [
+    "3dgs",
+    "3dgs-npz",
+    "3dgs-spz",
+    "3dgs-sog",
+    "3dgs-voxel",
+]
+rdg_inspector = ["myth_render/rdg_inspector"]
+rdg_bench_support = ["myth_render/rdg_bench_support", "myth_assets/3dgs-validation"]
+scene_bench_support = ["myth_scene/scene_bench_support"]
+parallel_animation = ["myth_render/parallel_animation"]
+parallel_transforms = ["myth_render/parallel_transforms"]
+egui = ["dep:myth_egui"]
+debug_view = ["myth_render/debug_view", "myth_scene/debug_view", "myth_scene_io?/debug_view"]
+gltf-meshopt = ["gltf", "myth_assets/gltf-meshopt"]
+http = ["myth_assets/http", "myth_scene_io?/http"]
+advanced_noise = ["myth_render/advanced_noise", "myth_app/advanced_noise"]
+
+[profile.release.package.myth_assets]
+codegen-units = 1
+
+[lints]
+workspace = true
+
+[workspace.metadata.gallery]
+frontend_dir = "demo_apps/gallery"
+demo_apps_dir = "demo_apps"
+examples_dir = "examples"
+# Gallery is independently built and served at <base>/gallery/.
+dist_dir = "dist/gallery"
