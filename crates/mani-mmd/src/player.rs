@@ -224,6 +224,25 @@ impl MmdPlayer {
         Ok(())
     }
 
+    /// Evaluates `clip` at `frame` and snaps/settles Bullet physics directly onto that pose
+    /// with zero velocity so starting a clip, seeking, or looping never teleports colliders
+    /// through cloth or hair.
+    ///
+    /// # Errors
+    /// Returns [`MmdError::Bullet`] if Bullet reset fails.
+    pub fn reset_to_clip_frame(&mut self, clip: &MmdClip, frame: f32) -> Result<(), MmdError> {
+        self.runtime.reset_ik_history();
+        if self.physics.is_some() && self.runtime.physics_mode().steps_backend() {
+            self.runtime
+                .evaluate_clip_frame_before_physics(clip.as_runtime_clip(), frame);
+            self.reset_physics()?;
+        } else {
+            self.runtime
+                .evaluate_clip_frame(clip.as_runtime_clip(), frame);
+        }
+        Ok(())
+    }
+
     /// Evaluates `clip` at `frame` (30 fps MMD frames) and steps Bullet physics by `dt_seconds`
     /// when physics is attached and enabled.
     ///
