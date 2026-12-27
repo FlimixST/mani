@@ -63,6 +63,7 @@ pub struct MmdMythRig {
     scale: f32,
     base_positions: Vec<[f32; 3]>,
     scratch_positions: Vec<[f32; 3]>,
+    dirty_vertices: Vec<usize>,
 }
 
 impl MmdMythRig {
@@ -73,6 +74,7 @@ impl MmdMythRig {
             scale: asset.scale,
             base_positions: asset.base_positions.clone(),
             scratch_positions: asset.base_positions.clone(),
+            dirty_vertices: Vec::new(),
         }
     }
 
@@ -145,18 +147,30 @@ impl MmdMythRig {
     }
 
     fn evaluate_morphed_positions(&mut self, model: &MmdModel, player: &MmdPlayer) {
-        self.scratch_positions.copy_from_slice(&self.base_positions);
+        // Restore only the vertices touched on the previous frame instead of copying all vertices.
+        for &idx in &self.dirty_vertices {
+            if let (Some(dst), Some(&src)) = (
+                self.scratch_positions.get_mut(idx),
+                self.base_positions.get(idx),
+            ) {
+                *dst = src;
+            }
+        }
+        self.dirty_vertices.clear();
+
         let weights = player.morph_weights();
         for (morph, &weight) in model.parsed().morphs.iter().zip(weights.iter()) {
             if weight.abs() <= 1e-6 || morph.vertex_offsets.is_empty() {
                 continue;
             }
             for offset in &morph.vertex_offsets {
-                if let Some(pos) = self.scratch_positions.get_mut(offset.vertex_index as usize) {
+                let idx = offset.vertex_index as usize;
+                if let Some(pos) = self.scratch_positions.get_mut(idx) {
                     let delta = pmx_position_to_myth(offset.position, self.scale);
                     pos[0] += delta[0] * weight;
                     pos[1] += delta[1] * weight;
                     pos[2] += delta[2] * weight;
+                    self.dirty_vertices.push(idx);
                 }
             }
         }

@@ -317,7 +317,7 @@ pub struct BoundingSphere {
     pub radius: f32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Geometry {
     uuid: Uuid,
 
