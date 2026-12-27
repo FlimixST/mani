@@ -66,7 +66,8 @@ fn mmd_distance_attenuation(
     cutoff_distance: f32,
     decay_exponent: f32,
 ) -> f32 {
-    var falloff = 1.0 / max(pow(max(light_distance, 1e-4), decay_exponent), 0.01);
+    // Soft +1.0 denominator prevents extreme close-range hotspots on toon surfaces.
+    var falloff = 1.0 / (1.0 + pow(max(light_distance, 0.0), max(decay_exponent, 1.0)));
     if (cutoff_distance > 0.0) {
         let ratio = light_distance / cutoff_distance;
         let r2 = ratio * ratio;
@@ -117,10 +118,11 @@ fn mmd_eval_local_light(
         return vec3<f32>(0.0);
     }
 
+    // Toon base lighting is already near unit brightness; damp local lights to avoid clipping.
     let radiance = max(
         st_local_lights[light_index].color * st_local_lights[light_index].intensity,
         vec3<f32>(0.0),
-    ) * (att * MMD_RECIPROCAL_PI);
+    ) * (att * MMD_RECIPROCAL_PI * 0.28);
 
     let ndotl = dot(n, light_dir);
     let toon_diffuse = smoothstep(-0.05, 0.35, ndotl);
